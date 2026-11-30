@@ -84,6 +84,25 @@ const webhookTestLimiter = rateLimit({
   },
 });
 
+// Org invitation create + revoke share one bucket. Each call can send an
+// email, and on 2026-11-29 a script looped invite → revoke to spam inboxes.
+// The real per-org / per-recipient caps live in ssp-relay-enterprise; this
+// only blunts bursts. 10/min/IP is well above clicking through an invite list.
+const invitationMutationLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 10,
+  standardHeaders: 'draft-8',
+  legacyHeaders: false,
+  keyGenerator: clientIpKey,
+  message: {
+    status: 'error',
+    data: {
+      message:
+        'Too many invitation changes. Please wait a minute and try again.',
+    },
+  },
+});
+
 // Unauthenticated /stripe/prices — purely static data (env vars + tier
 // presets, no Stripe API call). Cached aggressively at the HTTP layer so
 // in-memory rate limiting is mostly belt-and-suspenders. Higher cap so a
@@ -660,14 +679,19 @@ export default (app) => {
   });
 
   // SSP Enterprise - Organization Invitation endpoints
-  app.post('/v1/enterprise/organizations/:id/invitations', (req, res) => {
-    enterpriseApi.postOrgInvitation(req, res);
-  });
+  app.post(
+    '/v1/enterprise/organizations/:id/invitations',
+    invitationMutationLimiter,
+    (req, res) => {
+      enterpriseApi.postOrgInvitation(req, res);
+    },
+  );
   app.get('/v1/enterprise/organizations/:id/invitations', (req, res) => {
     enterpriseApi.getOrgInvitations(req, res);
   });
   app.delete(
     '/v1/enterprise/organizations/:id/invitations/:invId',
+    invitationMutationLimiter,
     (req, res) => {
       enterpriseApi.deleteOrgInvitation(req, res);
     },
