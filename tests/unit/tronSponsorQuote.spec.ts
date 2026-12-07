@@ -51,6 +51,11 @@ function request(extra = {}) {
   };
 }
 
+/** The vault's nonce reservations (not the quoted-price records). */
+function nonceReservations(cols) {
+  return cols.reservations.docs.filter((d) => d.vault !== '#quote');
+}
+
 function setup(opts: { trx?: bigint; usdt?: bigint } = {}) {
   const env = makeRuntime();
   const { node } = env;
@@ -142,7 +147,7 @@ describe('TRON sponsor quote', function () {
     const a = await quoteWithRuntime(rt, request(), { trusted: false });
     const b = await quoteWithRuntime(rt, request(), { trusted: false });
     expect([a.nonce, b.nonce]).to.deep.equal(['0', '1']);
-    expect(cols.reservations.docs).to.have.length(2);
+    expect(nonceReservations(cols)).to.have.length(2);
   });
 
   it('reuses a nonce once its reservation expired (deadline passed)', async function () {
@@ -168,7 +173,7 @@ describe('TRON sponsor quote', function () {
     }
     const q = await quoteWithRuntime(rt, request(), { trusted: false });
     expect(q.nonce).to.equal('0');
-    expect(cols.reservations.docs).to.have.length(
+    expect(nonceReservations(cols)).to.have.length(
       MAX_ACTIVE_RESERVATIONS_PER_VAULT,
     );
   });
@@ -305,12 +310,14 @@ describe('TRON sponsor quote', function () {
   });
 
   it('adds +25k energy for a TRX call to an account that does not exist', async function () {
-    const { rt, node } = setup({ trx: 50_000_000n });
+    const { rt, node, clock } = setup({ trx: 50_000_000n });
     const calls = callsJson([trxTransferCall(RECIPIENT, 1_000_000n)]);
     const existing = await quoteWithRuntime(rt, request({ calls }), {
       trusted: false,
     });
     node.state.accounts.delete(RECIPIENT);
+    // Quotes share node reads for 3 s: the next block shows the new state.
+    clock.now += 4_000;
     const fresh = await quoteWithRuntime(rt, request({ calls }), {
       trusted: false,
     });

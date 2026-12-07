@@ -116,6 +116,7 @@ import {
 import {
   CATFEE_MAX_QUANTITY,
   CATFEE_MIN_QUANTITY,
+  rentalMaxPerHourFromEnv,
   rentalProviderFromEnv,
   type EnergyRentalProvider,
 } from './tronEnergyRental';
@@ -126,7 +127,9 @@ import {
   type TronChain,
   type TronQuote,
   type TronQuoteRequest,
+  type TronRefusalKind,
   type TronSponsorContext,
+  type TronSponsorDisabledReason,
 } from '../types/tron';
 
 // ---------------------------------------------------------------------------
@@ -295,17 +298,29 @@ const COMMITTED_ENERGY_VAULT = '#committed';
 const FAILURE_EVENT_TTL_MS = 86_400_000;
 /** More failure events than this in 24 h: something is badly wrong — refuse. */
 const MAX_FAILURE_EVENTS_READ = 10_000;
+const IN_FLIGHT_BUSY = 'TRON sponsor temporarily busy';
 /** Concurrent commitments that only collided with each other retry this often. */
 const COMMIT_RETRIES = 3;
 /** Per-vault acceptance lock (a document in the reservations collection). */
 const VAULT_LOCK_NONCE = 'broadcast-lock';
 /** How long a crashed lock holder can block a vault's broadcasts. */
 const VAULT_LOCK_TTL_MS = 3 * 60 * 1000;
+/** Wall-clock bound of one acceptance (well inside the lock TTL). */
+const MAX_ACCEPTANCE_MS = 90_000;
 const VAULT_LOCK_POLL_MS = 100;
 const VAULT_LOCK_POLLS = 60;
 const MAX_RELAYERS = 16;
 const MAX_OP_JSON_BYTES = 64 * 1024;
 const SPONSOR_META_TTL_MS = 5 * 60 * 1000;
+/** Extra polls (doubling pause, ≤ 60 s) while a receipt cannot be read. */
+const DEFAULT_UNKNOWN_ATTEMPTS = 40;
+/**
+ * Node reads per minute the public quote route may spend (per process). The
+ * relay's whole TRON budget at the proxy Worker is 900/min (TRON_RL_RELAY):
+ * half of it stays free for broadcast simulations and receipt polling however
+ * hard the unauthenticated quote route is hit.
+ */
+export const DEFAULT_QUOTE_NODE_READS_PER_MINUTE = 450;
 const TX_EXPIRATION_MS = 60_000n;
 
 // ---------------------------------------------------------------------------
@@ -317,14 +332,29 @@ const TX_EXPIRATION_MS = 60_000n;
  * message is safe to return to the caller; nothing secret goes into it.
  */
 export class TronSponsorRefusal extends Error {
-  constructor(message: string) {
+  /**
+   * What the caller should do (TRON_FIX_SPEC §4): `defer` = transient, try
+   * again later; `requote` = the fee / Op is no longer valid, build a new
+   * one; `fail` = permanent for this Op.
+   */
+  readonly refusal: TronRefusalKind;
+
+  constructor(message: string, refusal: TronRefusalKind = 'fail') {
     super(message);
     this.name = 'TronSponsorRefusal';
+    this.refusal = refusal;
   }
 }
 
-function refuse(message: string): never {
-  throw new TronSponsorRefusal(message);
+function refuse(message: string, refusal: TronRefusalKind = 'fail'): never {
+  throw new TronSponsorRefusal(message, refusal);
+}
+
+/** `refusal` of any error a sponsor call threw (non-refusals are transient). */
+export function refusalKindOf(e: unknown): TronRefusalKind {
+  if (e instanceof TronSponsorRefusal) return e.refusal;
+  const k = (e as { refusal?: unknown } | null)?.refusal;
+  return k === 'defer' || k === 'requote' || k === 'fail' ? k : 'defer';
 }
 
 function isDuplicateKeyError(e: unknown): boolean {
@@ -688,9 +718,30 @@ export interface TronRuntime {
   rates: () => UsdRates;
   nowMs: () => number;
   sleep: (ms: number) => Promise<void>;
-  confirm: { intervalMs: number; attempts: number };
+  /**
+   * Receipt polling: `attempts` polls every `intervalMs`, then (outcome still
+   * unknown) up to `unknownAttempts` more with a doubling pause capped at
+   * `maxIntervalMs` before the outcome is recorded as unknown.
+   */
+  confirm: {
+    intervalMs: number;
+    attempts: number;
+    unknownAttempts?: number;
+    maxIntervalMs?: number;
+  };
   rrIndex: number;
   sponsorMeta: { at: number; meta: SponsorMeta } | null;
+  /** Rentals per rolling hour, persisted (shared by processes, restarts). */
+  rentalMaxPerHour?: number;
+  /** Node reads the PUBLIC quote route may spend per minute (0 = no bound). */
+  quoteNodeReadsPerMinute?: number;
+  /**
+   * Reads the dashboard pause switch (tron_sponsor_control, TRON_FIX_SPEC
+   * §3). Omitted = never paused (tests); throws on a read error.
+   */
+  readControl?: () => Promise<{ paused: boolean; reason: string } | null>;
+  /** Last pause state read (≤ CONTROL_CACHE_MS old when used). */
+  controlCache?: { at: number; paused: boolean; reason: string } | null;
 }
 
 async function defaultCollections(): Promise<TronCollections> {
@@ -702,17 +753,61 @@ async function defaultCollections(): Promise<TronCollections> {
   };
 }
 
-function defaultRates(): UsdRates {
-  const crypto = (ratesService.getRates().crypto ?? {}) as Record<
-    string,
-    unknown
-  >;
+/**
+ * A TRX/USD rate older than this never prices a USDT fee: the feed refreshes
+ * every 5 minutes and keeps its last value when a fetch fails, so without a
+ * bound a dead feed would price USDT fees from an arbitrarily old rate.
+ */
+export const MAX_RATE_AGE_MS = 30 * 60 * 1000;
+
+/**
+ * The sponsor's view of the rate feed. `fetchedAtMs` is when the crypto rates
+ * were last fetched successfully (null = never): a stale or never-fetched
+ * feed gives `trxUsd: null`, which makes USDT fees unavailable (TRX only).
+ */
+export function ratesFromFeed(
+  crypto: Record<string, unknown>,
+  fetchedAtMs: number | null,
+  nowMs: number,
+): UsdRates {
+  const fresh =
+    typeof fetchedAtMs === 'number' &&
+    Number.isFinite(fetchedAtMs) &&
+    nowMs - fetchedAtMs <= MAX_RATE_AGE_MS;
   const trx = crypto.trx;
   const usdt = crypto.usdt;
   return {
-    trxUsd: isSaneTrxRate(trx) ? trx : null,
-    usdtUsd: typeof usdt === 'number' ? usdt : 1,
+    trxUsd: fresh && isSaneTrxRate(trx) ? trx : null,
+    usdtUsd: fresh && typeof usdt === 'number' ? usdt : 1,
   };
+}
+
+function defaultRates(): UsdRates {
+  return ratesFromFeed(
+    (ratesService.getRates().crypto ?? {}) as Record<string, unknown>,
+    ratesService.cryptoRatesFetchedAt(),
+    Date.now(),
+  );
+}
+
+async function defaultReadControl(
+  chain: TronChain,
+): Promise<{ paused: boolean; reason: string } | null> {
+  const db = await serviceHelper.databaseConnection();
+  const doc = (await db
+    .db(config.database.database)
+    .collection(config.collections.tronSponsorControl)
+    .findOne({ _id: chain })) as { paused?: unknown; reason?: unknown } | null;
+  if (!doc) return null;
+  return {
+    paused: doc.paused === true,
+    reason: typeof doc.reason === 'string' ? doc.reason : '',
+  };
+}
+
+function configuredNonNegativeInt(key: string, fallback: number): number {
+  const n = config.has(key) ? Number(config.get<number>(key)) : fallback;
+  return Number.isSafeInteger(n) && n >= 0 ? n : fallback;
 }
 
 function buildRuntime(chain: TronChain): TronRuntime {
@@ -748,9 +843,21 @@ function buildRuntime(chain: TronChain): TronRuntime {
     rates: defaultRates,
     nowMs: () => Date.now(),
     sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
-    confirm: { intervalMs: 3_000, attempts: 80 },
+    confirm: {
+      intervalMs: 3_000,
+      attempts: 80,
+      unknownAttempts: DEFAULT_UNKNOWN_ATTEMPTS,
+      maxIntervalMs: 60_000,
+    },
     rrIndex: 0,
     sponsorMeta: null,
+    rentalMaxPerHour: rentalMaxPerHourFromEnv(),
+    quoteNodeReadsPerMinute: configuredNonNegativeInt(
+      'tron.quoteNodeReadsPerMinute',
+      DEFAULT_QUOTE_NODE_READS_PER_MINUTE,
+    ),
+    readControl: () => defaultReadControl(chain),
+    controlCache: null,
   };
 }
 
@@ -771,20 +878,139 @@ export function __setRuntimeForTests(
   else runtimes[chain] = rt;
 }
 
+// The sponsor's locks ARE its unique Mongo indexes (digest dedupe, the
+// per-vault lock, nonce reservations, idempotent failure events). If they
+// could not be created, every "duplicate key" the code relies on silently
+// never happens, so sponsoring is refused on every chain (fail closed).
+let indexFailure: string | null = null;
+
+/** Called by databaseIndexCreationService: null = indexes are in place. */
+export function setTronIndexFailure(reason: string | null): void {
+  indexFailure = reason;
+}
+
+/**
+ * Create the sponsor's indexes. Never throws: a failure is logged and turns
+ * sponsoring off (setTronIndexFailure) instead of running without locks.
+ */
+export async function ensureTronIndexes(database: {
+  collection(name: string): {
+    createIndex(keys: Document, options?: Document): Promise<unknown>;
+  };
+}): Promise<boolean> {
+  try {
+    const tronOps = database.collection(config.collections.tronSponsorOps);
+    // Audit data: NO TTL. The unique digest index is also the broadcast
+    // dedupe lock (one sponsored transaction per signed Op).
+    await tronOps.createIndex({ digest: 1 }, { unique: true });
+    await tronOps.createIndex({ vault: 1, createdAt: -1 });
+    await tronOps.createIndex({ status: 1 });
+    // The dashboard lists and aggregates per chain by time.
+    await tronOps.createIndex({ chain: 1, createdAt: -1 });
+    const tronReservations = database.collection(
+      config.collections.tronNonceReservations,
+    );
+    // Quote nonce reservations live until the quoted Op's deadline.
+    await tronReservations.createIndex(
+      { expiresAt: 1 },
+      { expireAfterSeconds: 0 },
+    );
+    await tronReservations.createIndex(
+      { chain: 1, vault: 1, nonce: 1 },
+      { unique: true },
+    );
+    setTronIndexFailure(null);
+    return true;
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    log.error(
+      `[tronSponsor] could not create the sponsor's Mongo indexes; TRON sponsoring is DISABLED until the relay restarts with them in place: ${reason}`,
+    );
+    setTronIndexFailure(reason);
+    return false;
+  }
+}
+
+/** The static reason sponsoring is off (not the pause switch), or null. */
+function staticDisabledReason(
+  rt: TronRuntime,
+): Exclude<TronSponsorDisabledReason, 'paused'> | null {
+  if (!rt.killSwitchOn()) return 'env';
+  if (!isDeploymentComplete(rt.network)) return 'not_deployed';
+  if (rt.relayers.length === 0) return 'no_relayer_keys';
+  if (indexFailure !== null) return 'db_indexes';
+  return null;
+}
+
 /** Why the sponsor is off on this chain, or null when it is on. */
 export function unavailableReason(rt: TronRuntime): string | null {
-  if (!rt.killSwitchOn()) return 'TRON_SPONSOR_ENABLED is off';
-  if (!isDeploymentComplete(rt.network)) {
-    return 'the TRON vault contracts are not deployed on this network yet';
+  switch (staticDisabledReason(rt)) {
+    case 'env':
+      return 'TRON_SPONSOR_ENABLED is off';
+    case 'not_deployed':
+      return 'the TRON vault contracts are not deployed on this network yet';
+    case 'no_relayer_keys':
+      return 'no relayer keys are configured';
+    case 'db_indexes':
+      return 'the sponsor database indexes are missing';
+    default:
+      return null;
   }
-  if (rt.relayers.length === 0) return 'no relayer keys are configured';
-  return null;
 }
 
 function requireAvailable(rt: TronRuntime): void {
   const reason = unavailableReason(rt);
   if (reason !== null) {
-    refuse(`TRON sponsorship is not available on ${rt.chain}: ${reason}`);
+    refuse(
+      `TRON sponsorship is not available on ${rt.chain}: ${reason}`,
+      'defer',
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Pause switch (TRON_FIX_SPEC §3)
+// ---------------------------------------------------------------------------
+
+/** The dashboard's pause switch is re-read at most this often. */
+export const CONTROL_CACHE_MS = 15_000;
+
+/**
+ * The pause state of this chain, read from tron_sponsor_control at most every
+ * 15 s. A read error never pauses by itself: it is logged and the last state
+ * that WAS read stays in force (not paused if none was). The env kill switch
+ * is the hard stop.
+ */
+export async function pauseState(
+  rt: TronRuntime,
+): Promise<{ paused: boolean; reason: string }> {
+  const off = { paused: false, reason: '' };
+  if (!rt.readControl) return off;
+  const now = rt.nowMs();
+  const cached = rt.controlCache ?? null;
+  if (cached && now - cached.at >= 0 && now - cached.at < CONTROL_CACHE_MS) {
+    return { paused: cached.paused, reason: cached.reason };
+  }
+  try {
+    const doc = await rt.readControl();
+    const next = doc ?? off;
+    rt.controlCache = { at: now, paused: next.paused, reason: next.reason };
+    return { paused: next.paused, reason: next.reason };
+  } catch (e) {
+    log.error(
+      `[tronSponsor] ${rt.chain}: pause switch unreadable (${(e as Error).message}); keeping the last known state`,
+    );
+    return cached ? { paused: cached.paused, reason: cached.reason } : off;
+  }
+}
+
+async function requireNotPaused(rt: TronRuntime): Promise<void> {
+  const { paused, reason } = await pauseState(rt);
+  if (paused) {
+    refuse(
+      `TRON sponsorship is paused on ${rt.chain}${reason ? `: ${reason}` : ''}`,
+      'defer',
+    );
   }
 }
 
@@ -792,12 +1018,15 @@ function requireAvailable(rt: TronRuntime): void {
 // Context
 // ---------------------------------------------------------------------------
 
-export function getSponsorContext(chain: TronChain): TronSponsorContext {
-  const rt = getRuntime(chain);
+function contextOf(rt: TronRuntime, paused: boolean): TronSponsorContext {
   const n = rt.network;
+  const disabledReason: TronSponsorDisabledReason | null =
+    staticDisabledReason(rt) ?? (paused ? 'paused' : null);
   return {
-    enabled: unavailableReason(rt) === null,
-    chain,
+    enabled: disabledReason === null,
+    paused,
+    disabledReason,
+    chain: rt.chain,
     chainId: n.chainId.toString(),
     factory: n.factory,
     implementation: n.implementation,
@@ -808,6 +1037,25 @@ export function getSponsorContext(chain: TronChain): TronSponsorContext {
       usdt: CEILING_USDT_UNITS.toString(),
     },
   };
+}
+
+/**
+ * Synchronous context (the enterprise hook contract): the pause state is the
+ * last one read, refreshed in the background, so it is at most one call
+ * behind the 15 s cache.
+ */
+export function getSponsorContext(chain: TronChain): TronSponsorContext {
+  const rt = getRuntime(chain);
+  pauseState(rt).catch(() => undefined);
+  return contextOf(rt, rt.controlCache?.paused === true);
+}
+
+/** The context with the pause switch read now (≤ 15 s cache): the HTTP route. */
+export async function getSponsorContextFresh(
+  chain: TronChain,
+  rt: TronRuntime = getRuntime(chain),
+): Promise<TronSponsorContext> {
+  return contextOf(rt, (await pauseState(rt)).paused);
 }
 
 // ---------------------------------------------------------------------------
@@ -915,6 +1163,153 @@ function feeTokenAddress(kind: FeeKind, n: NetworkConfig): string {
 // Chain reads
 // ---------------------------------------------------------------------------
 
+// Every node read of the relay is charged to ONE shared bucket at the proxy
+// Worker (TRON_RL_RELAY, 900/min) and to the provider's daily quota, and a
+// request repeats many of them (the SDK's getCodeState alone is
+// getcontractinfo + getnowblock + getaccount, per call target). A request
+// therefore talks to the node through a scoped client that
+//   - answers repeated idempotent reads from a memo (always within one
+//     request; across requests for a short time on the quote route only);
+//   - on the PUBLIC quote route, charges every real node request to a
+//     per-minute budget, so quotes can never use the node capacity that
+//     broadcast simulations and receipt polling need.
+
+const CACHED_READ_PATHS = new Set([
+  '/wallet/getnowblock',
+  '/wallet/getaccount',
+  '/wallet/getcontractinfo',
+]);
+/** Head block reuse across requests (half a block). */
+const HEAD_TTL_MS = 1_500;
+/** Quote route only: balances and "no code" answers (one block). */
+const QUOTE_READ_TTL_MS = 3_000;
+/** Quote route only: an address that HAS code keeps it. */
+const QUOTE_CODE_TTL_MS = 60_000;
+const MAX_SHARED_READS = 5_000;
+
+interface SharedReads {
+  entries: Map<string, { at: number; ttl: number; value: Promise<unknown> }>;
+  quoteWindowStart: number;
+  quoteReadsUsed: number;
+}
+
+const sharedReads = new WeakMap<TronHttpClient, SharedReads>();
+
+function sharedReadsOf(client: TronHttpClient): SharedReads {
+  let shared = sharedReads.get(client);
+  if (!shared) {
+    shared = { entries: new Map(), quoteWindowStart: 0, quoteReadsUsed: 0 };
+    sharedReads.set(client, shared);
+  }
+  return shared;
+}
+
+function hasRuntimeCode(value: unknown): boolean {
+  const code = (value as { runtimecode?: unknown } | null)?.runtimecode;
+  return typeof code === 'string' && code.length > 0;
+}
+
+type RawPost = (path: string, body: unknown) => Promise<unknown>;
+
+/**
+ * A runtime whose client dedupes idempotent reads for ONE request. `quote`
+ * additionally shares those answers across quote requests for a few seconds
+ * and charges real node requests to the quote budget. The security decisions
+ * of a broadcast never use an answer from another request, except the head
+ * block (≤ 1.5 s old: it only makes getCodeState's freshness check stricter).
+ */
+export function scopedRuntime(
+  rt: TronRuntime,
+  mode: 'quote' | 'broadcast',
+): TronRuntime {
+  const base = rt.client;
+  const raw = (base as unknown as { post: RawPost }).post.bind(base);
+  const shared = sharedReadsOf(base);
+  const local = new Map<string, Promise<unknown>>();
+  const budget = mode === 'quote' ? (rt.quoteNodeReadsPerMinute ?? 0) : 0;
+
+  const spend = (): void => {
+    if (budget <= 0) return;
+    const now = rt.nowMs();
+    if (
+      now - shared.quoteWindowStart >= 60_000 ||
+      now < shared.quoteWindowStart
+    ) {
+      shared.quoteWindowStart = now;
+      shared.quoteReadsUsed = 0;
+    }
+    if (shared.quoteReadsUsed >= budget) {
+      refuse(
+        'TRON quotes are temporarily busy; try again in a minute',
+        'defer',
+      );
+    }
+    shared.quoteReadsUsed += 1;
+  };
+
+  const post: RawPost = (path, body) => {
+    if (!CACHED_READ_PATHS.has(path)) {
+      spend();
+      return raw(path, body);
+    }
+    const key = `${path}|${JSON.stringify(body)}`;
+    const mine = local.get(key);
+    if (mine) return mine;
+    const isHead = path === '/wallet/getnowblock';
+    const now = rt.nowMs();
+    if (isHead || mode === 'quote') {
+      const hit = shared.entries.get(key);
+      if (hit && now - hit.at >= 0 && now - hit.at < hit.ttl) {
+        local.set(key, hit.value);
+        return hit.value;
+      }
+    }
+    spend();
+    const value = raw(path, body);
+    local.set(key, value);
+    if (isHead || mode === 'quote') {
+      if (shared.entries.size >= MAX_SHARED_READS) shared.entries.clear();
+      const entry = {
+        at: now,
+        ttl: isHead ? HEAD_TTL_MS : QUOTE_READ_TTL_MS,
+        value,
+      };
+      shared.entries.set(key, entry);
+      value.then(
+        (v) => {
+          if (path === '/wallet/getcontractinfo' && hasRuntimeCode(v)) {
+            entry.ttl = QUOTE_CODE_TTL_MS;
+          }
+        },
+        () => {
+          // Never remember a failed read.
+          if (shared.entries.get(key) === entry) shared.entries.delete(key);
+          local.delete(key);
+        },
+      );
+    } else {
+      value.catch(() => local.delete(key));
+    }
+    return value;
+  };
+
+  const client = Object.create(base) as TronHttpClient;
+  Object.defineProperty(client, 'post', { value: post });
+  // The scoped runtime shares the real one's mutable state (round-robin
+  // index, sponsor metadata, pause cache) through accessors.
+  const scoped = Object.create(rt) as TronRuntime;
+  Object.defineProperty(scoped, 'client', { value: client });
+  for (const key of ['rrIndex', 'sponsorMeta', 'controlCache'] as const) {
+    Object.defineProperty(scoped, key, {
+      get: () => rt[key],
+      set: (v: never) => {
+        rt[key] = v;
+      },
+    });
+  }
+  return scoped;
+}
+
 async function sponsorMeta(rt: TronRuntime): Promise<SponsorMeta> {
   const now = rt.nowMs();
   if (rt.sponsorMeta && now - rt.sponsorMeta.at < SPONSOR_META_TTL_MS) {
@@ -922,7 +1317,7 @@ async function sponsorMeta(rt: TronRuntime): Promise<SponsorMeta> {
   }
   const c = await rt.client.getContract(rt.network.sponsor!);
   if (c === null || c.originAddress === null) {
-    refuse('TRON sponsor contract not found on chain');
+    refuse('TRON sponsor contract not found on chain', 'defer');
   }
   const meta: SponsorMeta = {
     origin: c.originAddress,
@@ -940,7 +1335,8 @@ async function trc20BalanceOrZero(
 ): Promise<bigint> {
   try {
     return await rt.client.trc20BalanceOf(token, holder);
-  } catch {
+  } catch (e) {
+    if (e instanceof TronSponsorRefusal) throw e; // e.g. the quote read budget
     return 0n;
   }
 }
@@ -955,8 +1351,15 @@ async function callEnergy(
 ): Promise<bigint> {
   if (call.data.length === 0) {
     // Plain TRX (or TRC-10) transfer: no token frame to simulate.
+    // Only a transfer that moves value activates a new account: an empty
+    // zero-value call never does, so it is not given that allowance (slack
+    // in the estimate is slack in the ×1.25 simulation check).
     let e = ENERGY.TRX_CALL;
-    if (call.to !== vault && (await rt.client.getAccount(call.to)) === null) {
+    if (
+      (call.value > 0n || call.tokenValue > 0n) &&
+      call.to !== vault &&
+      (await rt.client.getAccount(call.to)) === null
+    ) {
       e += ENERGY.NEW_ACCOUNT;
     }
     return e;
@@ -1129,7 +1532,7 @@ export async function pickAndReserveNonce(
       reserved.add(nonce.toString());
     }
   }
-  refuse('could not reserve a nonce for this vault; retry');
+  refuse('could not reserve a nonce for this vault; retry', 'defer');
 }
 
 /**
@@ -1166,24 +1569,99 @@ export function callsShapeKey(calls: readonly Call[]): string {
  * evicted: without this binding, an attacker's tiny quote on a victim's
  * nonce would make the victim's broadcast fail the ×1.25 check.
  */
-async function quotedEnergyFor(
+const QUOTED_FEE_VAULT = '#quote';
+
+function quotedFeeKey(vault: string, nonce: bigint, callsKey: string): string {
+  return createHash('sha256')
+    .update(`${vault}|${nonce.toString()}|${callsKey}`)
+    .digest('hex');
+}
+
+/**
+ * Remember the price the relay quoted for (vault, nonce, these calls) until
+ * the quote's deadline: a public broadcast of that Op must pay it
+ * (acceptLocked). It lives under its own key — not on the nonce reservation,
+ * which anyone's later quote for the vault can evict and take over — so a
+ * stranger quoting a victim's vault can never raise the price the victim's
+ * already signed Op is held to. A repeat of the same quote keeps the LOWEST
+ * price quoted: every one of them was the relay's own price.
+ */
+async function rememberQuotedFee(
+  rt: TronRuntime,
+  vault: string,
+  nonce: bigint,
+  callsKey: string,
+  fee: { trx: bigint; usdt: bigint | null },
+  deadline: bigint,
+  nowMs: number,
+): Promise<void> {
+  const { reservations } = await rt.collections();
+  const key = {
+    chain: rt.chain,
+    vault: QUOTED_FEE_VAULT,
+    nonce: quotedFeeKey(vault, nonce, callsKey),
+  };
+  const prev = await reservations.findOne(key);
+  const lower = (now: bigint | null, before: unknown): string | null => {
+    const b =
+      typeof before === 'string' && /^[1-9][0-9]{0,30}$/.test(before)
+        ? BigInt(before)
+        : null;
+    if (now === null) return b === null ? null : b.toString();
+    return (b !== null && b < now ? b : now).toString();
+  };
+  const prevExpires = prev ? new Date(prev.expiresAt).getTime() : 0;
+  const expires = Math.max(Number(deadline) * 1000, prevExpires || 0);
+  await reservations.updateOne(
+    key,
+    {
+      $set: {
+        ...key,
+        source: 'quote',
+        fee: {
+          trx: lower(fee.trx, prev?.fee?.trx),
+          usdt: lower(fee.usdt, prev?.fee?.usdt),
+        },
+        expiresAt: new Date(expires),
+      },
+      $setOnInsert: { createdAt: new Date(nowMs) },
+    },
+    { upsert: true },
+  );
+}
+
+async function quoteOnRecord(
   rt: TronRuntime,
   vault: string,
   nonce: bigint,
   kind: FeeKind,
   callsKey: string,
-): Promise<bigint | null> {
+): Promise<{ energy: bigint | null; fee: bigint | null }> {
   const { reservations } = await rt.collections();
   const r = await reservations.findOne({
     chain: rt.chain,
     vault,
     nonce: nonce.toString(),
   });
-  if (!r || r.callsKey !== callsKey) return null;
-  const e = r.energy?.[kind === 'TRX' ? 'trx' : 'usdt'];
-  return typeof e === 'number' && Number.isSafeInteger(e) && e > 0
-    ? BigInt(e)
-    : null;
+  const field = kind === 'TRX' ? 'trx' : 'usdt';
+  // The quoted PRICE is kept apart from the nonce reservation (which another
+  // quote can evict and take over): see rememberQuotedFee.
+  const q = await reservations.findOne({
+    chain: rt.chain,
+    vault: QUOTED_FEE_VAULT,
+    nonce: quotedFeeKey(vault, nonce, callsKey),
+  });
+  const f = q?.fee?.[field];
+  const e = r && r.callsKey === callsKey ? r.energy?.[field] : undefined;
+  return {
+    energy:
+      typeof e === 'number' && Number.isSafeInteger(e) && e > 0
+        ? BigInt(e)
+        : null,
+    // The fee the relay quoted for this fee token (markup + floor included).
+    fee:
+      typeof f === 'string' && /^[1-9][0-9]{0,30}$/.test(f) ? BigInt(f) : null,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -1325,9 +1803,16 @@ export async function assertSponsorableCalls(
       continue;
     }
     if (c.data.length === 0) {
-      if (c.value > 0n && !(await isSafeValueRecipient(rt, c.to))) {
+      // EVERY empty-calldata call, whatever its value: a call with no value
+      // and no calldata still runs the target's fallback(), i.e. unknown code
+      // that can tell the simulation (energy cap 1.2M) from the broadcast
+      // (cap 1.25 × simulated) and burn S's energy for free. Only the vault
+      // itself (its own empty receive(); value is refused above) is exempt.
+      if (c.to !== vault && !(await isSafeValueRecipient(rt, c.to))) {
         refuse(
-          `call ${i}: a TRX transfer to a contract can't be sponsored; ${selfPay}`,
+          c.value > 0n
+            ? `call ${i}: a TRX transfer to a contract can't be sponsored; ${selfPay}`
+            : `call ${i}: an empty call to a contract can't be sponsored; ${selfPay}`,
         );
       }
       continue;
@@ -1361,12 +1846,16 @@ export async function assertSponsorableCalls(
 }
 
 export async function quoteWithRuntime(
-  rt: TronRuntime,
+  baseRt: TronRuntime,
   req: TronQuoteRequest,
   opts: QuoteOptions,
 ): Promise<TronQuote> {
   if (!req || typeof req !== 'object') refuse('invalid quote request');
-  requireAvailable(rt);
+  requireAvailable(baseRt);
+  await requireNotPaused(baseRt);
+  // Only the public route is charged to the quote read budget: the enterprise
+  // hook is authenticated and rate limited by the enterprise module.
+  const rt = scopedRuntime(baseRt, opts.trusted ? 'broadcast' : 'quote');
   const n = rt.network;
   const cfg = parseVaultConfig(req.signers, req.threshold);
   const vault = deriveVault(n, cfg).address;
@@ -1464,7 +1953,7 @@ export async function quoteWithRuntime(
       feeUsdt = null; // no trustworthy TRX/USD rate: TRX only
     }
     if (requested === 'USDT' && feeUsdt === null) {
-      refuse('USDT fees are unavailable right now (no TRX/USD rate)');
+      refuse('USDT fees are unavailable right now (no TRX/USD rate)', 'defer');
     }
 
     const out = tokenOutflows(calls, usdt, maxIndex);
@@ -1549,6 +2038,18 @@ export async function quoteWithRuntime(
         { upsert: true },
       );
     }
+
+    // The quoted price per fee token: what a public broadcast of this Op
+    // must pay (acceptLocked).
+    await rememberQuotedFee(
+      rt,
+      vault,
+      nonce,
+      callsKey,
+      { trx: feeTrx, usdt: feeUsdt },
+      deadline,
+      nowMs,
+    );
 
     const quote: TronQuote = {
       vault,
@@ -1661,6 +2162,47 @@ async function removeCommitment(rt: TronRuntime, id: string): Promise<void> {
     );
 }
 
+const RENTAL_VAULT = '#rental';
+const DEFAULT_RENTALS_PER_HOUR = 30;
+
+/**
+ * Claim one of the hour's rental slots (insert-then-count, like the energy
+ * commitments). The slot is keyed by the order id, so a retry of the same
+ * order within its minute — which the provider answers idempotently, without
+ * buying again — does not take a second slot. A claimed slot is kept for the
+ * hour even when the rental then fails: the cap bounds attempts.
+ */
+async function claimRentalSlot(
+  rt: TronRuntime,
+  clientOrderId: string,
+): Promise<boolean> {
+  const cap = rt.rentalMaxPerHour ?? DEFAULT_RENTALS_PER_HOUR;
+  const { reservations } = await rt.collections();
+  const now = rt.nowMs();
+  const key = { chain: rt.chain, vault: RENTAL_VAULT, nonce: clientOrderId };
+  let inserted = false;
+  try {
+    await reservations.insertOne({
+      ...key,
+      source: 'rental',
+      createdAt: new Date(now),
+      expiresAt: new Date(now + 3_600_000),
+    });
+    inserted = true;
+  } catch (e) {
+    if (!isDuplicateKeyError(e)) throw e;
+  }
+  if (!inserted) return true; // this order already holds its slot
+  const live = await reservations.countDocuments({
+    chain: rt.chain,
+    vault: RENTAL_VAULT,
+    expiresAt: { $gt: new Date(now) },
+  });
+  if (live <= cap) return true;
+  await reservations.deleteOne(key).catch(() => undefined);
+  return false;
+}
+
 /**
  * S must hold `need` energy beyond everything already committed. Insert-then-
  * sum: our commitment goes in FIRST, then all live commitments (ours
@@ -1686,6 +2228,7 @@ async function ensureSponsorEnergy(
       );
       refuse(
         'TRON sponsor temporarily unavailable (energy accounting unavailable); try again later or pay the network fee yourself',
+        'defer',
       );
     }
   };
@@ -1717,7 +2260,7 @@ async function ensureSponsorEnergy(
       log.warn(
         `[tronSponsor] ${rt.chain}: S ${origin} has ${res.availableEnergy} energy (${others} committed to pending broadcasts), needs ${need}; no rental provider, refusing`,
       );
-      refuse(unavailable);
+      refuse(unavailable, 'defer');
     }
     const shortfall = ((committed - res.availableEnergy) * 11n) / 10n;
     let quantity = ((shortfall + 999n) / 1000n) * 1000n;
@@ -1725,6 +2268,24 @@ async function ensureSponsorEnergy(
     if (quantity > CATFEE_MAX_QUANTITY) quantity = CATFEE_MAX_QUANTITY;
     // Idempotent per Op and minute: a retried request never buys twice.
     const clientOrderId = `ssp-${digestHex.slice(2, 34)}-${Math.floor(rt.nowMs() / 60_000)}`;
+    // The provider's own hourly cap lives in process memory; this one is in
+    // Mongo, so a restart or a second relay process cannot reset it.
+    let rentalAllowed: boolean;
+    try {
+      rentalAllowed = await accounting(() =>
+        claimRentalSlot(rt, clientOrderId),
+      );
+    } catch (e) {
+      await removeCommitment(rt, id);
+      throw e;
+    }
+    if (!rentalAllowed) {
+      await removeCommitment(rt, id);
+      log.error(
+        `[tronSponsor] ${rt.chain}: energy rental cap reached (${rt.rentalMaxPerHour ?? DEFAULT_RENTALS_PER_HOUR} per hour); refusing to rent more`,
+      );
+      refuse(unavailable, 'defer');
+    }
     try {
       const { orderId } = await rt.rental.rent({
         receiver: origin,
@@ -1739,7 +2300,7 @@ async function ensureSponsorEnergy(
       log.warn(
         `[tronSponsor] ${rt.chain}: energy rental failed: ${(e as Error).message}`,
       );
-      refuse(unavailable);
+      refuse(unavailable, 'defer');
     }
     const after = await rt.client.getAccountResource(origin);
     let afterCommitted: bigint;
@@ -1753,7 +2314,7 @@ async function ensureSponsorEnergy(
     }
     if (after.availableEnergy < afterCommitted) {
       await removeCommitment(rt, id);
-      refuse(unavailable);
+      refuse(unavailable, 'defer');
     }
     // The rental may have taken a while: hold the commitment a full window
     // from now (until this broadcast is surely in a block).
@@ -1800,7 +2361,10 @@ async function pickRelayer(rt: TronRuntime, bytes: bigint): Promise<Relayer> {
       );
     }
   }
-  refuse('TRON sponsor temporarily unavailable (no relayer can pay bandwidth)');
+  refuse(
+    'TRON sponsor temporarily unavailable (no relayer can pay bandwidth)',
+    'defer',
+  );
 }
 
 export interface SponsoredOpRecord {
@@ -1830,6 +2394,22 @@ export interface SponsoredOpRecord {
    * Absent on records written before 2026-10 (treated as proven).
    */
   vaultProven: boolean;
+  /**
+   * S's energy this transaction can burn (the sponsor's energy cap): what an
+   * Op counts for in the failure budgets while it is not known to have
+   * succeeded, and when its outcome can never be read.
+   */
+  energyAtStake: number;
+  /** The transaction's expiration (unix ms, chain time). */
+  txExpiration: number;
+  /** Seen succeeding in a block (not yet solidified): no longer at stake. */
+  inBlockOk?: boolean;
+  /**
+   * `failed` because no receipt could be read for the whole polling window
+   * (node unreachable) — NOT because the transaction is known to have
+   * failed. Counted like a failure until the reconciler reads the receipt.
+   */
+  outcomeUnknown?: boolean;
   status: 'broadcast' | 'confirmed' | 'failed';
   error?: string;
   createdAt: Date;
@@ -1848,14 +2428,23 @@ export interface SponsoredOpRecord {
 export interface BroadcastOptions {
   /** `clientKeyOf(ip)` of the HTTP caller; omitted = no per-client accounting. */
   clientKey?: string | null;
+  /**
+   * True only for the enterprise hook, which prices its own Ops (its own
+   * markup, quoted for a later execution): the fee then only has to cover
+   * today's cost. The public route (false, the default) must also pay the
+   * relay's quote: its markup and the fee floor.
+   */
+  trusted?: boolean;
 }
 
 export async function acceptAndBroadcast(
-  rt: TronRuntime,
+  baseRt: TronRuntime,
   req: TronBroadcastRequest,
   opts: BroadcastOptions = {},
 ): Promise<{ txid: string; confirmation: Promise<void> | null }> {
   if (!req || typeof req !== 'object') refuse('invalid broadcast request');
+  // Repeated node reads of this one request are answered from a memo.
+  const rt = scopedRuntime(baseRt, 'broadcast');
   const n = rt.network;
   if (n.factory === null || n.implementation === null) {
     refuse(`TRON vaults are not deployed on ${rt.chain} yet`);
@@ -1898,19 +2487,21 @@ export async function acceptAndBroadcast(
   }
 
   requireAvailable(rt);
+  await requireNotPaused(rt);
 
   // Fee recipient, fee token, calls, deadline.
   if (op.fee.recipient !== n.feeCollector) {
-    refuse('fee recipient must be the SSP fee collector');
+    refuse('fee recipient must be the SSP fee collector', 'requote');
   }
   const kind = feeKindOf(op.fee.token, n);
-  if (kind === null) refuse('fee token must be TRX or the network USDT');
+  if (kind === null)
+    refuse('fee token must be TRX or the network USDT', 'requote');
   if (op.calls.length > MAX_CALLS) refuse(`at most ${MAX_CALLS} calls`);
   await assertSponsorableCalls(rt, vault, op.calls);
   const nowMs = rt.nowMs();
   const nowS = BigInt(Math.floor(nowMs / 1000));
   if (op.deadline <= nowS + MIN_DEADLINE_MARGIN_S) {
-    refuse('Op deadline has passed or is too close');
+    refuse('Op deadline has passed or is too close', 'requote');
   }
   if (op.deadline > nowS + MAX_DEADLINE_WINDOW_S) {
     refuse('Op deadline is too far in the future');
@@ -1932,6 +2523,7 @@ export async function acceptAndBroadcast(
     );
     refuse(
       'TRON sponsor temporarily unavailable (vault history unavailable); try again later or pay the network fee yourself',
+      'defer',
     );
   }
 
@@ -1953,6 +2545,7 @@ export async function acceptAndBroadcast(
     if (++attempt > VAULT_LOCK_POLLS) {
       refuse(
         'TRON sponsor temporarily unavailable for this vault (another sponsored operation is being processed); retry in a few seconds',
+        'defer',
       );
     }
     await lockPause(VAULT_LOCK_POLL_MS);
@@ -1960,6 +2553,39 @@ export async function acceptAndBroadcast(
   }
   const held = token;
   let released = false;
+  // The lock expires VAULT_LOCK_TTL_MS after it was taken (a crashed holder
+  // must not block the vault for ever), but an acceptance is a chain of node
+  // calls with 15 s timeouts and can take longer than any fixed TTL on a
+  // degraded node. `stillHeld` extends OUR lock atomically and reports
+  // whether we still own it; acceptLocked calls it before every step that
+  // matters and stops if the lock was lost, so a second acceptance for the
+  // vault can never run next to this one. The whole acceptance is also
+  // bounded in wall-clock time.
+  const acceptanceStartedMs = Date.now();
+  const stillHeld = async (): Promise<void> => {
+    if (Date.now() - acceptanceStartedMs > MAX_ACCEPTANCE_MS) {
+      refuse(
+        'TRON sponsor temporarily unavailable (the operation took too long to check); retry in a few seconds',
+        'defer',
+      );
+    }
+    let renewed: boolean;
+    try {
+      renewed = await renewVaultLock(rt, vault, held);
+    } catch (e) {
+      log.error(
+        `[tronSponsor] ${rt.chain}: vault lock renewal failed for ${vault}: ${(e as Error).message}`,
+      );
+      renewed = false;
+    }
+    if (!renewed) {
+      released = true; // not ours any more: never delete the new holder's
+      refuse(
+        'TRON sponsor temporarily unavailable for this vault (its lock was lost while the operation was being checked); retry in a few seconds',
+        'defer',
+      );
+    }
+  };
   const release = async (): Promise<void> => {
     if (released) return;
     released = true;
@@ -1981,6 +2607,9 @@ export async function acceptAndBroadcast(
       proven,
       kind,
       release,
+      stillHeld,
+      trusted: opts.trusted === true,
+      baseRt,
     });
   } finally {
     if (!released) await release();
@@ -2025,6 +2654,30 @@ async function tryLockVault(
     { $set: fields },
   );
   return stale ? token : null;
+}
+
+/**
+ * Extend OUR lock by a full TTL. False when it is no longer ours (it expired
+ * and another request took it over): the caller must stop.
+ */
+async function renewVaultLock(
+  rt: TronRuntime,
+  vault: string,
+  token: string,
+): Promise<boolean> {
+  const { reservations } = await rt.collections();
+  const now = rt.nowMs();
+  const mine = await reservations.findOneAndUpdate(
+    {
+      chain: rt.chain,
+      vault,
+      nonce: VAULT_LOCK_NONCE,
+      token,
+      expiresAt: { $gt: new Date(now) },
+    },
+    { $set: { expiresAt: new Date(now + VAULT_LOCK_TTL_MS) } },
+  );
+  return !!mine;
 }
 
 async function unlockVault(
@@ -2086,10 +2739,23 @@ async function assertFailureBudget(
   clientKey: string | null,
   /** Whether the vault of this request is proven (isProvenVault). */
   proven: boolean,
+  /**
+   * False (before the vault lock): recorded failures only — a cheap early
+   * refusal. True (after this Op's own record is inserted, before it is
+   * broadcast): ALSO everything that is broadcast but not yet seen
+   * succeeding in a block, this Op included, at the energy it puts at stake.
+   * Failure events only exist seconds after a transaction is in a block, so
+   * without this a burst of N concurrent Ops would all pass limits that the
+   * first failure then shows were exceeded N times over. Insert-then-sum: of
+   * any two racing Ops at least the later reader sees both.
+   */
+  inFlightOf: { vault: string; digest: string } | null = null,
 ): Promise<void> {
+  const withInFlight = inFlightOf !== null;
   let events: Document[];
+  let unsettled: Document[] = [];
   try {
-    const { reservations } = await rt.collections();
+    const { reservations, ops } = await rt.collections();
     events = await reservations
       .find({
         chain: rt.chain,
@@ -2098,20 +2764,33 @@ async function assertFailureBudget(
       })
       .limit(MAX_FAILURE_EVENTS_READ)
       .toArray();
+    if (withInFlight) {
+      unsettled = (
+        await ops
+          .find({ chain: rt.chain, status: 'broadcast' })
+          .limit(MAX_FAILURE_EVENTS_READ)
+          .toArray()
+      ).filter((d) => d.inBlockOk !== true);
+    }
   } catch (e) {
     log.error(
       `[tronSponsor] ${rt.chain}: failure accounting unavailable: ${(e as Error).message}`,
     );
     refuse(
       'TRON sponsor temporarily unavailable (failure accounting unavailable); try again later or pay the network fee yourself',
+      'defer',
     );
   }
-  if (events.length >= MAX_FAILURE_EVENTS_READ) {
+  if (
+    events.length >= MAX_FAILURE_EVENTS_READ ||
+    unsettled.length >= MAX_FAILURE_EVENTS_READ
+  ) {
     log.error(
       `[tronSponsor] ${rt.chain}: circuit breaker OPEN — ${events.length}+ on-chain failures in 24 h`,
     );
     refuse(
       'TRON sponsor temporarily unavailable (too many sponsored transactions failed on-chain recently); try again later or pay the network fee yourself',
+      'defer',
     );
   }
   const hourAgo = nowMs - 3_600_000;
@@ -2150,6 +2829,64 @@ async function assertFailureBudget(
     }
     if (clientKey !== null && ev.clientKey === clientKey) byClient++;
   }
+  if (withInFlight) {
+    // Not yet known to have succeeded: counted as if it will fail, at the
+    // energy it can cost S (a record without the figure: the launch cap).
+    // "Others" are what was already there: one Op alone is never refused
+    // for its own stake, and its own vault does not count toward the
+    // distinct-vault rule of the chain-wide breaker (which must stay
+    // expensive to trip: ≥ 3 OTHER vaults failed or at stake).
+    let othersNew = burnedNew;
+    const otherChainVaults = new Set(chainVaults);
+    otherChainVaults.delete(inFlightOf.vault);
+    for (const d of unsettled) {
+      const own = d.digest === inFlightOf.digest;
+      const stake =
+        typeof d.energyAtStake === 'number' && d.energyAtStake > 0
+          ? d.energyAtStake
+          : Number(MAX_SPONSORED_ENERGY);
+      if (separateNewPool && d.vaultProven === false) {
+        burnedNew += stake;
+        if (!own) othersNew += stake;
+      } else {
+        burned += stake;
+        if (!own && String(d.vault) !== inFlightOf.vault) {
+          otherChainVaults.add(String(d.vault));
+        }
+      }
+      if (
+        Array.isArray(d.signers) &&
+        (d.signers as unknown[]).some(
+          (x) => typeof x === 'string' && mine.has(x),
+        )
+      ) {
+        bySigner++;
+      }
+      if (clientKey !== null && d.clientKey === clientKey) byClient++;
+    }
+    // This Op is in every figure, so the limits are "may not exceed".
+    const over =
+      (rt.maxFailedEnergyPerHour > 0 &&
+        burned > rt.maxFailedEnergyPerHour &&
+        otherChainVaults.size >= MIN_VAULTS_FOR_CHAIN_BREAKER) ||
+      (!proven &&
+        separateNewPool &&
+        othersNew > 0 &&
+        burnedNew > rt.maxNewVaultFailedEnergyPerHour) ||
+      bySigner > MAX_ONCHAIN_FAILURES_PER_SIGNER_PER_DAY ||
+      (clientKey !== null &&
+        byClient > MAX_ONCHAIN_FAILURES_PER_CLIENT_PER_DAY);
+    if (over) {
+      log.warn(
+        `[tronSponsor] ${rt.chain}: refusing a broadcast on in-flight exposure (failed + unconfirmed: chain ${burned}/${rt.maxFailedEnergyPerHour} energy over ${otherChainVaults.size} other vaults, new vaults ${burnedNew}/${rt.maxNewVaultFailedEnergyPerHour}, this signer ${bySigner}, this client ${byClient})`,
+      );
+      refuse(
+        `${IN_FLIGHT_BUSY} (too many sponsored operations are waiting for confirmation); retry in a few seconds`,
+        'defer',
+      );
+    }
+    return;
+  }
   if (
     rt.maxFailedEnergyPerHour > 0 &&
     burned >= rt.maxFailedEnergyPerHour &&
@@ -2160,6 +2897,7 @@ async function assertFailureBudget(
     );
     refuse(
       'TRON sponsor temporarily unavailable (too many sponsored transactions failed on-chain recently); try again later or pay the network fee yourself',
+      'defer',
     );
   }
   if (
@@ -2172,16 +2910,19 @@ async function assertFailureBudget(
     );
     refuse(
       `TRON sponsor temporarily unavailable for new vaults (too many sponsored transactions of new vaults failed on-chain recently); vaults that have paid ${rt.newVaultPaidOps} sponsored fees are not affected. Try again later or pay the network fee yourself`,
+      'defer',
     );
   }
   if (bySigner >= MAX_ONCHAIN_FAILURES_PER_SIGNER_PER_DAY) {
     refuse(
       `sponsored operations signed by a key of this operation failed on-chain ${bySigner} times in the last 24 h, so sponsorship is paused for it; pay the network fee yourself or try again later`,
+      'defer',
     );
   }
   if (byClient >= MAX_ONCHAIN_FAILURES_PER_CLIENT_PER_DAY) {
     refuse(
       `sponsored operations from this client failed on-chain ${byClient} times in the last 24 h, so sponsorship is paused; pay the network fee yourself or try again later`,
+      'defer',
     );
   }
 }
@@ -2275,7 +3016,13 @@ export function clientKeyOf(ip: string | null | undefined): string | null {
 function onchainFailuresSince(docs: Document[], cutoffMs: number): number {
   let n = 0;
   for (const d of docs) {
-    if (d.status === 'failed' && typeof d.energyUsed === 'number') n++;
+    // An outcome that could not be read counts like a failure (fail closed).
+    if (
+      d.status === 'failed' &&
+      (typeof d.energyUsed === 'number' || d.outcomeUnknown === true)
+    ) {
+      n++;
+    }
     if (Array.isArray(d.priorFailures)) {
       for (const f of d.priorFailures as { at?: unknown }[]) {
         const at = new Date(f?.at as string | number | Date).getTime();
@@ -2302,6 +3049,12 @@ async function acceptLocked(
     kind: FeeKind;
     /** Releases the vault lock once the record makes this Op visible. */
     release: () => Promise<void>;
+    /** Extends the vault lock; refuses when it was lost or time is up. */
+    stillHeld: () => Promise<void>;
+    /** The enterprise hook (prices its own Ops). */
+    trusted: boolean;
+    /** The unscoped runtime, for the long-running confirmation poller. */
+    baseRt: TronRuntime;
   },
 ): Promise<{ txid: string; confirmation: Promise<void> | null }> {
   const { cfg, vault, op, digestHex, signaturesPacked, kind, proven } = p;
@@ -2331,7 +3084,7 @@ async function acceptLocked(
       createdAt: { $gte: dayAgo },
     });
     if (recent >= rt.maxOpsPerVaultPerDay) {
-      refuse('daily sponsored-operation limit reached for this vault');
+      refuse('daily sponsored-operation limit reached for this vault', 'defer');
     }
   }
 
@@ -2344,6 +3097,7 @@ async function acceptLocked(
   if (failures >= MAX_ONCHAIN_FAILURES_PER_VAULT_PER_DAY) {
     refuse(
       `sponsored operations of this vault failed on-chain ${failures} times in the last 24 h, so sponsorship is paused for it; pay the network fee yourself or try again later`,
+      'defer',
     );
   }
 
@@ -2362,7 +3116,7 @@ async function acceptLocked(
     })
     .toArray();
   if (inFlight.some((r) => String(r.nonce) === op.nonce.toString())) {
-    refuse('another Op with this nonce is already being broadcast');
+    refuse('another Op with this nonce is already being broadcast', 'defer');
   }
   let pending = 0;
   for (const r of inFlight) {
@@ -2373,6 +3127,7 @@ async function acceptLocked(
   if (pending >= MAX_IN_FLIGHT_PER_VAULT) {
     refuse(
       'too many unconfirmed sponsored operations for this vault; wait a few seconds for the previous one to reach a block',
+      'defer',
     );
   }
 
@@ -2387,10 +3142,11 @@ async function acceptLocked(
   if (meta.consumeUserResourcePercent !== 0n) {
     refuse(
       'TRON sponsor misconfigured (consume_user_resource_percent is not 0)',
+      'defer',
     );
   }
   if (meta.originEnergyLimit <= 0n) {
-    refuse('TRON sponsor misconfigured (origin_energy_limit is 0)');
+    refuse('TRON sponsor misconfigured (origin_energy_limit is 0)', 'defer');
   }
 
   // Relayer (bandwidth pre-check), then the full simulation from it.
@@ -2402,6 +3158,7 @@ async function acceptLocked(
     nowMs: BigInt(nowMs),
   });
   const relayer = await pickRelayer(rt, estBytes);
+  await p.stillHeld();
   // Simulate with the largest cap we would ever sponsor; the broadcast then
   // caps the vault call at ~1.25x what the simulation used, so an Op that
   // diverges on-chain (a recipient that gains code, a racing Op) costs S at
@@ -2421,9 +3178,10 @@ async function acceptLocked(
   });
   // `sim.ok` is false on ret[0].ret === 'FAILED', a result message or a
   // missing result.result: a reverting simulation still says result: true.
-  if (!sim.ok) refuse(`simulation failed: ${simulationFailure(sim).message}`);
+  if (!sim.ok)
+    refuse(`simulation failed: ${simulationFailure(sim).message}`, 'defer');
   const energy = sim.energyUsed;
-  if (energy <= 0n) refuse('simulation returned no energy usage');
+  if (energy <= 0n) refuse('simulation returned no energy usage', 'defer');
 
   // Build and sign now so the cost uses the exact bandwidth.
   const block = await rt.client.getNowBlock();
@@ -2434,10 +3192,17 @@ async function acceptLocked(
   if (op.deadline * 1000n < expiration) {
     refuse(
       'Op deadline has passed or is too close (it must outlast the transaction expiry)',
+      'requote',
     );
   }
   let timestamp = BigInt(nowMs);
   if (timestamp >= expiration) timestamp = block.timestamp;
+  // ≤ 1.25 × the vault's ceiling: an unproven vault never puts more than
+  // ~1.25 × its lower cap of S's energy at stake.
+  const energyCap = broadcastEnergyCap(
+    energy,
+    proven ? MAX_SPONSORED_ENERGY : (energyCeiling * 5n + 3n) / 4n,
+  );
   const raw = buildExecuteTransaction({
     owner: relayer.address,
     target: sponsor,
@@ -2445,12 +3210,7 @@ async function acceptLocked(
     op,
     signaturesPacked,
     feeLimit: 0n, // omitted: the relayer can never burn TRX for energy
-    // ≤ 1.25 × the vault's ceiling: an unproven vault never puts more than
-    // ~1.25 × its lower cap of S's energy at stake.
-    energyCap: broadcastEnergyCap(
-      energy,
-      proven ? MAX_SPONSORED_ENERGY : (energyCeiling * 5n + 3n) / 4n,
-    ),
+    energyCap,
     ref: block.ref,
     expiration,
     timestamp,
@@ -2460,7 +3220,8 @@ async function acceptLocked(
   const txid = txidHex(raw);
   const bandwidthBytes = signedTxBandwidthBytes(txHex);
 
-  // fee ≥ cost now, NO markup.
+  // fee ≥ cost now, NO markup: the floor under every sponsored Op.
+  const rates = rt.rates();
   let minFee: bigint;
   try {
     minFee = minimumFee({
@@ -2468,25 +3229,64 @@ async function acceptLocked(
       energy,
       bandwidthBytes,
       energyPriceSun: rt.energyPriceSun,
-      rates: rt.rates(),
+      rates,
     });
   } catch (e) {
-    refuse(`cannot price a ${kind} fee right now: ${(e as Error).message}`);
+    refuse(
+      `cannot price a ${kind} fee right now: ${(e as Error).message}`,
+      'defer',
+    );
   }
   if (op.fee.amount < minFee) {
     refuse(
       `fee ${op.fee.amount} is below the current cost ${minFee} (${energy} energy, ${bandwidthBytes} bytes); request a new quote`,
+      'requote',
     );
   }
 
-  // Energy caps: quote × 1.25, launch cap, origin_energy_limit.
-  let quoted = await quotedEnergyFor(
+  const onRecord = await quoteOnRecord(
     rt,
     vault,
     op.nonce,
     kind,
     callsShapeKey(op.calls),
   );
+
+  // The public route must also pay the relay's PRICE, not just its cost:
+  // the fee the relay quoted for this Op (markup and floor included) or,
+  // with no quote on record for these calls, what it would quote now. A
+  // client that signs its own, lower fee is otherwise sponsored at cost. The
+  // enterprise hook prices its own Ops (its own markup) and is not held to
+  // the consumer price.
+  if (!p.trusted) {
+    let price = onRecord.fee;
+    if (price === null) {
+      try {
+        price = priceFee({
+          token: kind,
+          energy,
+          bandwidthBytes,
+          energyPriceSun: rt.energyPriceSun,
+          markup: rt.defaultMarkup,
+          rates,
+        });
+      } catch (e) {
+        refuse(
+          `cannot price a ${kind} fee right now: ${(e as Error).message}`,
+          'defer',
+        );
+      }
+    }
+    if (op.fee.amount < price) {
+      refuse(
+        `fee ${op.fee.amount} is below the sponsored price ${price}; request a new quote`,
+        'requote',
+      );
+    }
+  }
+
+  // Energy caps: quote × 1.25, launch cap, origin_energy_limit.
+  let quoted = onRecord.energy;
   if (quoted === null) {
     log.warn(
       `[tronSponsor] ${rt.chain}: no quote on record for ${vault} nonce ${op.nonce} and these calls; re-estimating`,
@@ -2505,6 +3305,7 @@ async function acceptLocked(
   if (energy * QUOTE_TOLERANCE_DEN > quoted * QUOTE_TOLERANCE_NUM) {
     refuse(
       `simulated energy ${energy} exceeds the quoted ${quoted} by more than 25%; request a new quote`,
+      'requote',
     );
   }
   if (energy > MAX_SPONSORED_ENERGY) {
@@ -2527,6 +3328,9 @@ async function acceptLocked(
   // OUT_OF_ENERGY and S's partial energy would be lost).
   await ensureSponsorEnergy(rt, meta.origin, energy, digestHex);
 
+  // The lock must still be ours when the record goes in.
+  await p.stillHeld();
+
   // Record first: the unique digest index is the concurrency lock.
   const record: SponsoredOpRecord = {
     txid,
@@ -2546,52 +3350,129 @@ async function acceptLocked(
     signers: [...p.signedBy],
     clientKey: p.clientKey,
     vaultProven: proven,
+    energyAtStake: Number(energyCap),
+    txExpiration: Number(expiration),
     status: 'broadcast',
     createdAt: new Date(nowMs),
   };
-  if (existing && existing.status === 'failed') {
-    // Retrying a failed Op reuses its record (unique digest). Keep the
-    // evidence of an attempt that failed ON-CHAIN (S paid for it): the
-    // per-vault failure limit and the audit trail both need it.
-    const prior = (
-      Array.isArray(existing.priorFailures) ? existing.priorFailures : []
-    ) as Record<string, unknown>[];
-    const priorFailures =
-      typeof existing.energyUsed === 'number'
-        ? [
-            ...prior,
-            {
-              txid: String(existing.txid),
-              at: existing.createdAt,
-              energyUsed: existing.energyUsed,
-              originEnergyUsed: existing.originEnergyUsed ?? null,
-              error: existing.error ?? null,
-            },
-          ].slice(-MAX_PRIOR_FAILURES_KEPT)
-        : prior;
-    const claimed = await ops.findOneAndUpdate(
-      { digest: digestHex, status: 'failed', txid: existing.txid },
-      {
-        $set: {
-          ...record,
-          ...(priorFailures.length > 0 ? { priorFailures } : {}),
+  // Insert-then-check, so two Ops that only collided with each other may
+  // BOTH be refused: each then withdraws its record, backs off (randomised)
+  // and places it again, like the energy commitments do.
+  for (let placing = 0; ; placing++) {
+    if (existing && existing.status === 'failed') {
+      // Retrying a failed Op reuses its record (unique digest). Keep the
+      // evidence of an attempt that failed ON-CHAIN (S paid for it): the
+      // per-vault failure limit and the audit trail both need it.
+      const prior = (
+        Array.isArray(existing.priorFailures) ? existing.priorFailures : []
+      ) as Record<string, unknown>[];
+      const unknownOutcome = existing.outcomeUnknown === true;
+      const priorFailures =
+        typeof existing.energyUsed === 'number' || unknownOutcome
+          ? [
+              ...prior,
+              {
+                txid: String(existing.txid),
+                at: existing.createdAt,
+                energyUsed:
+                  typeof existing.energyUsed === 'number'
+                    ? existing.energyUsed
+                    : typeof existing.energyAtStake === 'number'
+                      ? existing.energyAtStake
+                      : 0,
+                originEnergyUsed: existing.originEnergyUsed ?? null,
+                error: existing.error ?? null,
+              },
+            ].slice(-MAX_PRIOR_FAILURES_KEPT)
+          : prior;
+      const claimed = await ops.findOneAndUpdate(
+        { digest: digestHex, status: 'failed', txid: existing.txid },
+        {
+          $set: {
+            ...record,
+            ...(priorFailures.length > 0 ? { priorFailures } : {}),
+          },
+          $unset: {
+            error: '',
+            confirmedAt: '',
+            inBlockOk: '',
+            outcomeUnknown: '',
+          },
         },
-        $unset: { error: '', confirmedAt: '' },
-      },
-    );
-    if (!claimed) {
-      const winner = await ops.findOne({ digest: digestHex });
-      if (winner) return { txid: String(winner.txid), confirmation: null };
-      refuse('concurrent broadcast of the same Op; retry');
+      );
+      if (!claimed) {
+        const winner = await ops.findOne({ digest: digestHex });
+        if (winner) return { txid: String(winner.txid), confirmation: null };
+        refuse('concurrent broadcast of the same Op; retry', 'defer');
+      }
+    } else {
+      try {
+        await ops.insertOne({ ...record });
+      } catch (e) {
+        if (!isDuplicateKeyError(e)) throw e;
+        const winner = await ops.findOne({ digest: digestHex });
+        return { txid: String(winner?.txid ?? txid), confirmation: null };
+      }
     }
-  } else {
+    // With the record in place (visible to every other acceptance), re-check
+    // the failure budgets INCLUDING everything broadcast but not yet seen
+    // succeeding — this Op too. A refusal takes the record back out.
     try {
-      await ops.insertOne({ ...record });
+      await assertFailureBudget(
+        rt,
+        rt.nowMs(),
+        p.signedBy,
+        p.clientKey,
+        proven,
+        {
+          vault,
+          digest: digestHex,
+        },
+      );
     } catch (e) {
-      if (!isDuplicateKeyError(e)) throw e;
-      const winner = await ops.findOne({ digest: digestHex });
-      return { txid: String(winner?.txid ?? txid), confirmation: null };
+      const undo =
+        existing && existing.status === 'failed'
+          ? ops.updateOne(
+              { digest: digestHex, txid, status: 'broadcast' },
+              {
+                $set: {
+                  status: 'failed',
+                  txid: existing.txid,
+                  createdAt: existing.createdAt,
+                  energyUsed: existing.energyUsed ?? null,
+                  originEnergyUsed: existing.originEnergyUsed ?? null,
+                  ...(existing.error !== undefined
+                    ? { error: existing.error }
+                    : {}),
+                  ...(existing.outcomeUnknown === true
+                    ? { outcomeUnknown: true }
+                    : {}),
+                  // The claim above filed the old attempt under priorFailures:
+                  // put the list back so it is not counted twice.
+                  priorFailures: Array.isArray(existing.priorFailures)
+                    ? existing.priorFailures
+                    : [],
+                },
+              },
+            )
+          : ops.deleteOne({ digest: digestHex, txid, status: 'broadcast' });
+      await undo.catch((err: unknown) =>
+        log.error(
+          `[tronSponsor] ${rt.chain}: could not withdraw the record of a refused Op ${digestHex}: ${(err as Error).message}`,
+        ),
+      );
+      if (
+        e instanceof TronSponsorRefusal &&
+        e.message.startsWith(IN_FLIGHT_BUSY) &&
+        placing < COMMIT_RETRIES
+      ) {
+        await lockPause(25 + Math.floor(Math.random() * 100));
+        await p.stillHeld();
+        continue;
+      }
+      throw e;
     }
+    break;
   }
   // The 'broadcast' record now holds the vault's in-flight slot.
   await p.release();
@@ -2603,7 +3484,7 @@ async function acceptLocked(
         { digest: digestHex, txid },
         { $set: { status: 'failed', error: `node returned txid ${res.txid}` } },
       );
-      refuse('node returned a different txid than the one signed');
+      refuse('node returned a different txid than the one signed', 'defer');
     }
   } catch (e) {
     if (e instanceof TronSponsorRefusal) throw e;
@@ -2619,7 +3500,9 @@ async function acceptLocked(
     } else {
       // Transport failure: the node may have accepted it. Keep the record in
       // 'broadcast' and let the poller settle it; a retry returns this txid.
-      confirmSponsoredTx(rt, txid, digestHex).catch((err) => log.error(err));
+      confirmSponsoredTx(p.baseRt, txid, digestHex).catch((err) =>
+        log.error(err),
+      );
       throw new Error(
         `TRON broadcast outcome unknown for ${txid}: ${(e as Error).message}`,
       );
@@ -2628,7 +3511,7 @@ async function acceptLocked(
   log.info(
     `[tronSponsor] ${rt.chain} broadcast ${txid} vault=${vault} nonce=${op.nonce} relayer=${relayer.address} energy=${energy} fee=${op.fee.amount} ${kind}`,
   );
-  const confirmation = confirmSponsoredTx(rt, txid, digestHex);
+  const confirmation = confirmSponsoredTx(p.baseRt, txid, digestHex);
   return { txid, confirmation };
 }
 
@@ -2641,11 +3524,124 @@ function toSafeNumber(v: unknown): number | null {
   return null;
 }
 
+type TxInfo = NonNullable<
+  Awaited<ReturnType<TronHttpClient['getTransactionInfo']>>
+>;
+
+/** Mongo writes of the poller are retried: a blip must not lose a receipt. */
+async function dbRetry<T>(rt: TronRuntime, f: () => Promise<T>): Promise<T> {
+  let last: unknown;
+  for (let i = 0; i < 3; i++) {
+    try {
+      return await f();
+    } catch (e) {
+      last = e;
+      await rt.sleep(1_000 * 2 ** i);
+    }
+  }
+  throw last;
+}
+
+/** Write a solidified receipt to the Op's record (only if `filter` matches). */
+async function writeReceipt(
+  rt: TronRuntime,
+  txid: string,
+  digestHex: string,
+  info: TxInfo,
+  filter: Document,
+  failureNoted: boolean,
+): Promise<void> {
+  const { ops, reservations } = await rt.collections();
+  const receipt = (info.raw.receipt ?? {}) as Record<string, unknown>;
+  const receiptFields = {
+    energyUsed: Number(info.energyUsageTotal),
+    energyPenalty: toSafeNumber(receipt.energy_penalty_total) ?? 0,
+    originEnergyUsed: Number(info.originEnergyUsage),
+    netUsage: Number(info.netUsage),
+    netFee: Number(info.netFee),
+  };
+  if (info.energyFee > 0n) {
+    log.warn(
+      `[tronSponsor] ${rt.chain} ${txid}: energy_fee ${info.energyFee} sun was burned — S did not cover the whole transaction`,
+    );
+  }
+  if (info.result === 'SUCCESS') {
+    await dbRetry(rt, () =>
+      ops.updateOne(
+        { digest: digestHex, txid, ...filter },
+        {
+          $set: {
+            ...receiptFields,
+            status: 'confirmed',
+            inBlockOk: true,
+            confirmedAt: new Date(rt.nowMs()),
+          },
+          $unset: { error: '', outcomeUnknown: '' },
+        },
+      ),
+    );
+    // A conservative "unknown outcome" failure event of this transaction is
+    // withdrawn now that it is known to have succeeded.
+    await reservations
+      .deleteOne({ chain: rt.chain, vault: FAILURE_EVENT_VAULT, nonce: txid })
+      .catch(() => undefined);
+    log.info(`[tronSponsor] ${rt.chain} confirmed ${txid}`);
+    return;
+  }
+  const why =
+    info.revert && info.revert.kind === 'custom'
+      ? `: ${info.revert.signature}`
+      : info.revert && info.revert.kind === 'error'
+        ? `: ${info.revert.message}`
+        : info.resMessage
+          ? `: ${info.resMessage}`
+          : '';
+  await dbRetry(rt, () =>
+    ops.updateOne(
+      { digest: digestHex, txid, ...filter },
+      {
+        $set: {
+          ...receiptFields,
+          status: 'failed',
+          error: `${info.result}${why}`,
+        },
+        $unset: { outcomeUnknown: '', inBlockOk: '' },
+      },
+    ),
+  );
+  if (!failureNoted) {
+    await recordOnchainFailure(rt, txid, digestHex, failureEnergy(info));
+  }
+  log.warn(
+    `[tronSponsor] ${rt.chain} ${txid} failed on-chain: ${info.result}${why}`,
+  );
+}
+
+/** Pollers running in this process (one per transaction). */
+const activePollers = new Set<string>();
+
 /**
  * Poll walletsolidity/gettransactioninfobyid (HTTP only: the proxy's
  * WebSocket path is not dependable, as on Solana) until the transaction is
- * solidified, then record the receipt. A transaction that is still unknown
- * after all attempts has expired (60 s TaPoS window) and is marked failed.
+ * solidified, then record the receipt.
+ *
+ * The poller never mistakes "the node did not answer" for "the transaction
+ * failed" (fail closed):
+ *  - a receipt decides the record (confirmed / failed with its energy);
+ *  - "never included" is only concluded from the node's own answers: the
+ *    SOLIDIFIED head is past the transaction's expiration and the solidified
+ *    lookup, read after that head, still does not know it — twice in a row
+ *    (the proxy may answer from different nodes). S paid nothing;
+ *  - otherwise it keeps polling: `attempts` polls, then `unknownAttempts`
+ *    more with a doubling pause (≤ maxIntervalMs). The record stays
+ *    'broadcast' meanwhile, which keeps its energy counted in the in-flight
+ *    budgets and the vault's slot rules;
+ *  - if no receipt could be read at all, the record becomes `failed` with
+ *    `outcomeUnknown` and is counted as a FAILURE at the energy it had at
+ *    stake (per vault, per signing key, per client, and in its pool). The
+ *    reconciler corrects it when the receipt becomes readable.
+ * A database error is retried; if it persists the poller stops (logged) with
+ * the record still 'broadcast', and the reconciler starts a new poller.
  */
 export async function confirmSponsoredTx(
   rt: TronRuntime,
@@ -2653,16 +3649,52 @@ export async function confirmSponsoredTx(
   digestHex: string,
   attempts: number = rt.confirm.attempts,
 ): Promise<void> {
+  const key = `${rt.chain}:${txid}`;
+  if (activePollers.has(key)) return;
+  activePollers.add(key);
+  try {
+    await pollSponsoredTx(rt, txid, digestHex, attempts);
+  } finally {
+    activePollers.delete(key);
+  }
+}
+
+async function pollSponsoredTx(
+  rt: TronRuntime,
+  txid: string,
+  digestHex: string,
+  attempts: number,
+): Promise<void> {
   const { ops } = await rt.collections();
+  const rec = await dbRetry(rt, () => ops.findOne({ digest: digestHex, txid }));
+  if (!rec || rec.status !== 'broadcast') return; // settled by someone else
+  const createdMs = new Date(rec.createdAt).getTime();
+  const expirationMs =
+    typeof rec.txExpiration === 'number' && rec.txExpiration > 0
+      ? rec.txExpiration
+      : (Number.isFinite(createdMs) ? createdMs : rt.nowMs()) + 120_000;
+  const atStake =
+    typeof rec.energyAtStake === 'number' && rec.energyAtStake > 0
+      ? rec.energyAtStake
+      : Number(MAX_SPONSORED_ENERGY);
+  const unknownAttempts = Math.max(
+    0,
+    rt.confirm.unknownAttempts ?? DEFAULT_UNKNOWN_ATTEMPTS,
+  );
+  const maxIntervalMs = rt.confirm.maxIntervalMs ?? 60_000;
   // The circuit breaker learns of a failure from the in-block receipt (~3 s)
   // rather than waiting ~1 min for solidification; the record's status is
   // still decided by the solidified receipt only. The failure event is keyed
   // by txid, so seeing it twice (head + solidified, or a resumed poller)
   // counts it once.
   let seenInBlock = false;
+  let headOk = false;
   let failureNoted = false;
-  for (let i = 0; i < attempts; i++) {
-    await rt.sleep(rt.confirm.intervalMs);
+  let neverIncludedSeen = 0;
+  let pause = rt.confirm.intervalMs;
+  for (let i = 0; i < attempts + unknownAttempts; i++) {
+    if (i >= attempts) pause = Math.min(maxIntervalMs, pause * 2 || 1_000);
+    await rt.sleep(pause);
     if (!seenInBlock) {
       try {
         const head = await rt.client.getTransactionInfo(txid);
@@ -2676,98 +3708,197 @@ export async function confirmSponsoredTx(
               failureEnergy(head),
             );
             failureNoted = true;
+          } else {
+            headOk = true;
+            // Seen succeeding: its energy is no longer at stake.
+            await ops
+              .updateOne(
+                { digest: digestHex, txid, status: 'broadcast' },
+                { $set: { inBlockOk: true } },
+              )
+              .catch(() => undefined);
           }
         }
       } catch {
         // the solidified read below decides
       }
     }
-    let info: Awaited<ReturnType<TronHttpClient['getTransactionInfo']>>;
+    // Once the transaction can have expired, ask the node how far it has
+    // solidified — BEFORE the lookup, so the lookup reflects at least that.
+    let solidHeadMs: bigint | null = null;
+    if (!seenInBlock && (i >= attempts || rt.nowMs() > expirationMs)) {
+      try {
+        solidHeadMs = (await rt.client.getNowBlock({ solidified: true }))
+          .timestamp;
+      } catch {
+        solidHeadMs = null;
+      }
+    }
+    let info: TxInfo | null;
     try {
       info = await rt.client.getTransactionInfo(txid, { solidified: true });
     } catch {
+      neverIncludedSeen = 0;
       continue;
     }
-    if (info === null) continue;
-    const receipt = (info.raw.receipt ?? {}) as Record<string, unknown>;
-    const receiptFields = {
-      energyUsed: Number(info.energyUsageTotal),
-      energyPenalty: toSafeNumber(receipt.energy_penalty_total) ?? 0,
-      originEnergyUsed: Number(info.originEnergyUsage),
-      netUsage: Number(info.netUsage),
-      netFee: Number(info.netFee),
-    };
-    if (info.energyFee > 0n) {
-      log.warn(
-        `[tronSponsor] ${rt.chain} ${txid}: energy_fee ${info.energyFee} sun was burned — S did not cover the whole transaction`,
+    if (info !== null) {
+      await writeReceipt(
+        rt,
+        txid,
+        digestHex,
+        info,
+        { status: 'broadcast' },
+        failureNoted,
       );
+      return;
     }
-    if (info.result === 'SUCCESS') {
-      await ops.updateOne(
-        { digest: digestHex, txid },
-        {
-          $set: {
-            ...receiptFields,
-            status: 'confirmed',
-            confirmedAt: new Date(rt.nowMs()),
-          },
-          $unset: { error: '' },
-        },
-      );
-      log.info(`[tronSponsor] ${rt.chain} confirmed ${txid}`);
-    } else {
-      const why =
-        info.revert && info.revert.kind === 'custom'
-          ? `: ${info.revert.signature}`
-          : info.revert && info.revert.kind === 'error'
-            ? `: ${info.revert.message}`
-            : info.resMessage
-              ? `: ${info.resMessage}`
-              : '';
-      await ops.updateOne(
-        { digest: digestHex, txid },
-        {
-          $set: {
-            ...receiptFields,
-            status: 'failed',
-            error: `${info.result}${why}`,
-          },
-        },
-      );
-      if (!failureNoted) {
-        await recordOnchainFailure(rt, txid, digestHex, failureEnergy(info));
+    if (solidHeadMs !== null && solidHeadMs > BigInt(expirationMs)) {
+      neverIncludedSeen++;
+      if (neverIncludedSeen >= 2) {
+        await dbRetry(rt, () =>
+          ops.updateOne(
+            { digest: digestHex, txid, status: 'broadcast' },
+            {
+              $set: {
+                status: 'failed',
+                error: 'expired or dropped (never included in a block)',
+              },
+            },
+          ),
+        );
+        log.warn(
+          `[tronSponsor] ${rt.chain} ${txid} expired without being included`,
+        );
+        return;
       }
-      log.warn(
-        `[tronSponsor] ${rt.chain} ${txid} failed on-chain: ${info.result}${why}`,
-      );
+    } else {
+      neverIncludedSeen = 0;
     }
-    return;
   }
-  await ops.updateOne(
-    { digest: digestHex, txid, status: 'broadcast' },
-    {
-      $set: {
-        status: 'failed',
-        error: `not solidified after ${attempts} polls (expired or dropped)`,
+  // No receipt and no proof that it was never included: the outcome is
+  // UNKNOWN. Fail closed: count it as a failure at the energy at stake.
+  const polls = attempts + unknownAttempts;
+  const written = await dbRetry(rt, () =>
+    ops.updateOne(
+      { digest: digestHex, txid, status: 'broadcast' },
+      {
+        $set: {
+          status: 'failed',
+          outcomeUnknown: true,
+          error: `outcome unknown: no receipt could be read after ${polls} polls`,
+        },
       },
-    },
+    ),
   );
+  if (written.matchedCount === 0) return;
+  log.error(
+    `[tronSponsor] ${rt.chain} ${txid}: outcome unknown after ${polls} polls (node unreachable?); counted as a failure of ${atStake} energy until it can be read`,
+  );
+  if (!failureNoted && !headOk) {
+    await recordOnchainFailure(rt, txid, digestHex, atStake);
+  }
 }
 
+/**
+ * Settle what pollers left behind (run at startup and every few minutes):
+ *  - a record still 'broadcast' with no poller in this process (a restart, a
+ *    poller that died on a database error) gets a poller again;
+ *  - a record whose outcome was unknown is read once more and corrected
+ *    (confirmed, failed with its real energy, or never included).
+ */
+export async function reconcileSponsoredOps(rt: TronRuntime): Promise<void> {
+  const { ops, reservations } = await rt.collections();
+  const pending = await ops
+    .find({ chain: rt.chain, status: 'broadcast' })
+    .limit(200)
+    .toArray();
+  for (const p of pending) {
+    const ageMs = rt.nowMs() - new Date(p.createdAt).getTime();
+    confirmSponsoredTx(
+      rt,
+      String(p.txid),
+      String(p.digest),
+      ageMs > 10 * 60_000 ? 1 : rt.confirm.attempts,
+    ).catch((e) => log.error(e));
+  }
+  const unknown = await ops
+    .find({
+      chain: rt.chain,
+      status: 'failed',
+      outcomeUnknown: true,
+      createdAt: { $gte: new Date(rt.nowMs() - 7 * 86_400_000) },
+    })
+    .limit(200)
+    .toArray();
+  for (const u of unknown) {
+    const txid = String(u.txid);
+    const digestHex = String(u.digest);
+    try {
+      const solidHeadMs = (await rt.client.getNowBlock({ solidified: true }))
+        .timestamp;
+      const info = await rt.client.getTransactionInfo(txid, {
+        solidified: true,
+      });
+      const filter = { status: 'failed', outcomeUnknown: true };
+      if (info !== null) {
+        await writeReceipt(rt, txid, digestHex, info, filter, false);
+      } else if (
+        typeof u.txExpiration === 'number' &&
+        solidHeadMs > BigInt(u.txExpiration) &&
+        (await rt.client.getTransactionInfo(txid)) === null
+      ) {
+        await ops.updateOne(
+          { digest: digestHex, txid, ...filter },
+          {
+            $set: { error: 'expired or dropped (never included in a block)' },
+            $unset: { outcomeUnknown: '' },
+          },
+        );
+        await reservations.deleteOne({
+          chain: rt.chain,
+          vault: FAILURE_EVENT_VAULT,
+          nonce: txid,
+        });
+      }
+    } catch (e) {
+      log.warn(
+        `[tronSponsor] ${rt.chain}: could not reconcile ${txid} yet: ${(e as Error).message}`,
+      );
+    }
+  }
+}
+
+/**
+ * Accept and broadcast. Every error this throws carries
+ * `refusal: 'defer' | 'requote' | 'fail'` (TRON_FIX_SPEC §4): refusals say
+ * which; anything else (the node, the database, an unknown broadcast
+ * outcome) is transient, so it is `defer`.
+ */
 export async function broadcast(
   req: TronBroadcastRequest,
   opts: BroadcastOptions = {},
 ): Promise<{ txid: string }> {
-  if (!req || typeof req !== 'object' || !isTronChain(req.chain)) {
-    refuse('Invalid or unsupported TRON chain');
+  try {
+    if (!req || typeof req !== 'object' || !isTronChain(req.chain)) {
+      refuse('Invalid or unsupported TRON chain');
+    }
+    const { txid, confirmation } = await acceptAndBroadcast(
+      getRuntime(req.chain),
+      req,
+      opts,
+    );
+    confirmation?.catch((e) => log.error(e));
+    return { txid };
+  } catch (e) {
+    if (e instanceof Error && !(e instanceof TronSponsorRefusal)) {
+      try {
+        (e as Error & { refusal?: TronRefusalKind }).refusal = refusalKindOf(e);
+      } catch {
+        // a frozen error object: the caller falls back to `defer`
+      }
+    }
+    throw e;
   }
-  const { txid, confirmation } = await acceptAndBroadcast(
-    getRuntime(req.chain),
-    req,
-    opts,
-  );
-  confirmation?.catch((e) => log.error(e));
-  return { txid };
 }
 
 // ---------------------------------------------------------------------------
@@ -2798,21 +3929,20 @@ export async function resumePendingConfirmations(): Promise<void> {
     } catch {
       continue;
     }
-    const { ops } = await rt.collections();
-    const pending = await ops
-      .find({ chain, status: 'broadcast' })
-      .limit(200)
-      .toArray();
-    for (const p of pending) {
-      const ageMs = rt.nowMs() - new Date(p.createdAt).getTime();
-      confirmSponsoredTx(
-        rt,
-        String(p.txid),
-        String(p.digest),
-        ageMs > 10 * 60_000 ? 1 : rt.confirm.attempts,
-      ).catch((e) => log.error(e));
-    }
+    await reconcileSponsoredOps(rt).catch((e) => log.error(e));
   }
+}
+
+const RECONCILE_INTERVAL_MS = 5 * 60 * 1000;
+let reconcileTimer: ReturnType<typeof setInterval> | null = null;
+
+/** Start the periodic reconciler (idempotent; never keeps the process up). */
+export function startTronReconciler(): void {
+  if (reconcileTimer !== null) return;
+  reconcileTimer = setInterval(() => {
+    resumePendingConfirmations().catch((e) => log.error(e));
+  }, RECONCILE_INTERVAL_MS);
+  reconcileTimer.unref?.();
 }
 
 export async function logTronSponsorStatus(): Promise<void> {
@@ -2889,10 +4019,12 @@ export async function logTronSponsorStatus(): Promise<void> {
     }
   }
   await resumePendingConfirmations().catch((e) => log.error(e));
+  startTronReconciler();
 }
 
 export default {
   getSponsorContext,
+  getSponsorContextFresh,
   quote,
   broadcast,
   assertTronConfig,

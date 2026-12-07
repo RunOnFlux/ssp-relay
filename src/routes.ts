@@ -203,9 +203,15 @@ const unsignedRecoveryIdentityLimiter = rateLimit({
 
 // TRON sponsor broadcast — every accepted request makes SSP's energy account
 // pay for an on-chain transaction (reverts included), so it gets the same
-// 10/min/IP budget as the Solana paymaster plus
-// `requireWkIdentityAuthLegacyGated` on the route. The service's own
-// acceptance rule is the real guard.
+// 10/min/IP budget as the Solana paymaster. The route is strict
+// `requireWkIdentityAuth`: no released client ever called it unsigned, so
+// there is no legacy mode — an unsigned request is refused whatever
+// RELAY_LEGACY_UNAUTH_MODE says. SSP Key signs it like /v1/sol/broadcast
+// (ssp-key authenticateTronBroadcastBody): WK auth with payload action
+// 'action' over the body {chain, signers, threshold, op, signatures,
+// wkIdentity}; the middleware recomputes that hash from the received body
+// minus the four auth fields, so any changed field is refused. The service's
+// own acceptance rule stays the real guard (WK identities are free).
 const tronBroadcastLimiter = rateLimit({
   windowMs: 60 * 1000,
   max: 10,
@@ -221,15 +227,22 @@ const tronBroadcastLimiter = rateLimit({
   },
 });
 
-// TRON sponsor quote — no on-chain cost, but each quote runs several node
-// simulations and reserves a vault nonce until its deadline.
-// A 16-call quote costs ~35-40 TRON node reads (simulations, balances, nonce
-// bitmap), all charged to the relay's shared Worker bucket (TRON_RL_RELAY,
-// 900/min). 10/min per IP covers a user re-quoting while editing a send and
-// keeps one client from starving every other user's sponsored traffic.
+// TRON sponsor quote — no on-chain cost, but each quote reads the TRON node
+// and reserves a vault nonce until its deadline, and the route is public
+// (no auth). Every node read of the relay is charged to ONE shared bucket at
+// the proxy Worker (TRON_RL_RELAY, 900/min) and to the provider's daily
+// quota, which broadcast simulations and receipt polling need too.
+// Measured: a 16-call quote to 16 new recipients is ~36 node requests (it was
+// 69 before reads were deduplicated; a repeat of the same quote within a few
+// seconds is ~3), so 6/min per IP is at most ~220 reads/min from one client.
+// The hard bound is not this limiter but the service's own budget
+// (tron.quoteNodeReadsPerMinute, 450/min per process = half the Worker
+// bucket): once the public quote route has spent it, quotes are refused
+// until the minute rolls and the other half stays free for broadcasts and
+// receipt polling, however many IPs ask for quotes.
 const tronQuoteLimiter = rateLimit({
   windowMs: 60 * 1000,
-  max: 10,
+  max: 6,
   standardHeaders: 'draft-8',
   legacyHeaders: false,
   keyGenerator: clientIpKey,
@@ -544,7 +557,7 @@ export default (app) => {
   app.post(
     '/v1/tron/broadcast',
     tronBroadcastLimiter,
-    requireWkIdentityAuthLegacyGated,
+    requireWkIdentityAuth,
     (req, res) => {
       tronSponsorApi.postBroadcast(req, res);
     },

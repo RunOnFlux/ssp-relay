@@ -314,8 +314,9 @@ async function decodeTRONTransactionForApproval(rawTx, chain = 'tron') {
       amountBase: bigint;
       token: string;
     }[] = [];
+    let other = 0;
     for (const call of op.calls) {
-      if (call.data.length === 0 && call.tokenValue === 0n) {
+      if (call.data.length === 0 && call.tokenValue === 0n && call.value > 0n) {
         transfers.push({
           receiver: call.to,
           amountBase: call.value,
@@ -323,18 +324,37 @@ async function decodeTRONTransactionForApproval(rawTx, chain = 'tron') {
         });
         continue;
       }
-      const t = decodeTrc20Transfer(call.data);
+      // TRC-10 (tokenValue > 0, no calldata) is a transfer too, but of an
+      // asset this summary cannot name: it counts as "other".
+      const t =
+        call.tokenValue === 0n && call.value === 0n && call.data.length > 0
+          ? decodeTrc20Transfer(call.data)
+          : null;
       if (t) {
         transfers.push({
           receiver: t.to,
           amountBase: t.amount,
           token: call.to,
         });
+      } else {
+        other += 1;
       }
     }
     const first = transfers[0];
     if (!first) {
       throw new Error('TRON op has no transfer call');
+    }
+    // An Op with ANY call that is not a plain transfer (an approval, another
+    // contract call, a vault self-call) must never be announced as "a
+    // transaction of X to Y": the notification would hide what the approver
+    // is really asked to sign. Such an Op gets the generic text instead (the
+    // Key shows every call).
+    if (other > 0) {
+      return {
+        receiver: 'decodingError',
+        amount: 'decodingError',
+        tokenSymbol: 'decodingError',
+      };
     }
     let amount: string;
     let tokenSymbol: string;

@@ -269,7 +269,8 @@ interface HooksModule {
     // keys: it quotes (its own nonce + proposal-expiry deadline + markup) and
     // hands fully signed Ops to the public layer, which applies the sponsor
     // acceptance rule. tronQuote / tronSponsorBroadcast THROW Error(message)
-    // on refusal.
+    // on refusal; the Error thrown by tronSponsorBroadcast carries
+    // `refusal: 'defer' | 'requote' | 'fail'` (see TronRefusalKind).
     getTronSponsorContext?: (chain: TronChain) => TronSponsorContext;
     tronQuote?: (req: TronQuoteRequest) => Promise<TronQuote>;
     tronSponsorBroadcast?: (
@@ -1051,8 +1052,12 @@ async function init(deps: {
         // the txid (also for a duplicate of an Op already in flight);
         // confirmation continues in the background and lands in
         // tron_sponsor_ops.
+        // A refusal / failure THROWS an Error carrying
+        // `refusal: 'defer' | 'requote' | 'fail'` (TRON_FIX_SPEC §4).
+        // `trusted`: enterprise prices its own Ops (its own markup), so the
+        // consumer price (relay markup + floor) is not applied to them.
         tronSponsorBroadcast: (req: TronBroadcastRequest) =>
-          tronSponsorService.broadcast(req),
+          tronSponsorService.broadcast(req, { trusted: true }),
       });
       log.info('[HOOKS] Extension module loaded');
     }

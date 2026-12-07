@@ -1,6 +1,7 @@
 import tronSponsorService, {
   TronSponsorRefusal,
   clientKeyOf,
+  refusalKindOf,
 } from '../services/tronSponsorService';
 import { clientIpKey } from '../lib/clientIp';
 import serviceHelper from '../services/serviceHelper';
@@ -29,17 +30,20 @@ function sendError(res, error: unknown): void {
   // database, collections and indexes). It is logged above in full.
   const internal =
     !refusal && error instanceof Error && /^Mongo/.test(error.name);
-  res.json(
-    serviceHelper.createErrorMessage(
-      internal
-        ? 'Internal error'
-        : error instanceof Error
-          ? error.message
-          : 'Unknown error',
-      error instanceof Error && !internal ? error.name : 'Error',
-      refusal ? '400' : '500',
-    ),
+  const body = serviceHelper.createErrorMessage(
+    internal
+      ? 'Internal error'
+      : error instanceof Error
+        ? error.message
+        : 'Unknown error',
+    error instanceof Error && !internal ? error.name : 'Error',
+    refusal ? '400' : '500',
   );
+  // TRON_FIX_SPEC §4: what the caller should do with it (additive field).
+  res.json({
+    ...body,
+    data: { ...body.data, refusal: refusalKindOf(error) },
+  });
 }
 
 // GET /v1/tron/sponsor?chain=tron
@@ -51,7 +55,7 @@ async function getSponsor(req, res) {
     }
     res.json(
       serviceHelper.createDataMessage(
-        tronSponsorService.getSponsorContext(chain),
+        await tronSponsorService.getSponsorContextFresh(chain),
       ),
     );
   } catch (error) {

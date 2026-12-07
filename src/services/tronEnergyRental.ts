@@ -333,9 +333,16 @@ export function rentalProviderFromEnv(
     );
     return null;
   }
-  const cap = Number(env.TRON_ENERGY_RENTAL_MAX_PER_HOUR ?? 30);
   return withHourlyCap(
     new CatFeeClient({ apiKey, apiSecret, baseUrl: CATFEE_BASE_URLS[chain] }),
-    Number.isInteger(cap) && cap > 0 ? cap : 30,
+    rentalMaxPerHourFromEnv(env),
   );
+}
+
+/** TRON_ENERGY_RENTAL_MAX_PER_HOUR (default 30): rentals per rolling hour. */
+export function rentalMaxPerHourFromEnv(
+  env: NodeJS.ProcessEnv = process.env,
+): number {
+  const cap = Number(env.TRON_ENERGY_RENTAL_MAX_PER_HOUR ?? 30);
+  return Number.isInteger(cap) && cap > 0 ? cap : 30;
 }

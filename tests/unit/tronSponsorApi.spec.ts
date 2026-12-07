@@ -29,10 +29,12 @@ describe('TRON sponsor API', function () {
         sponsor: null,
         feeCollector: null,
         ceilings: { trx: '30000000', usdt: '8000000' },
+        paused: false,
+        disabledReason: 'not_deployed',
       };
       const stub = sinon
-        .stub(tronSponsorService, 'getSponsorContext')
-        .returns(ctx);
+        .stub(tronSponsorService, 'getSponsorContextFresh')
+        .resolves(ctx);
       const res = httpMocks.createResponse();
       await tronSponsorApi.getSponsor(
         httpMocks.createRequest({ method: 'GET', query: { chain: 'tron' } }),

@@ -31,6 +31,7 @@ export default {
     v1recoverypub: 'v1recoverypub', // object of w-k identity and recoveryXpub (public account xpub) + its detached signature. Persistent.
     tronSponsorOps: 'tron_sponsor_ops', // every sponsored TRON broadcast (audit data, NO TTL). Read directly by the dashboard.
     tronNonceReservations: 'tron_nonce_reservations', // TRON quote nonce reservations + quoted energy, TTL on expiresAt (= Op deadline)
+    tronSponsorControl: 'tron_sponsor_control', // one doc per chain {_id: 'tron'|'tronNile', paused, reason, updatedBy, updatedAt}. Written by the dashboard, read by the relay (≤ 15 s cache).
   },
   keys: {
     cmc: apisecrets.cmcApiKey,
@@ -76,6 +77,12 @@ export default {
     energyPriceSun: 45,
     // Default quote markup for consumer sends (enterprise passes its own).
     markup: 1.15,
+    // Node reads per minute the PUBLIC quote route may spend (counted in
+    // each process). The relay's whole TRON budget at the proxy Worker is 900/min
+    // (TRON_RL_RELAY): half stays free for broadcast simulations and receipt
+    // polling however hard the unauthenticated quote route is hit. 0 = no
+    // bound.
+    quoteNodeReadsPerMinute: 450,
     // Launch cap (plan §8.2): sponsored Ops per vault per rolling 24 h.
     // 0 disables the cap.
     maxOpsPerVaultPerDay: 50,

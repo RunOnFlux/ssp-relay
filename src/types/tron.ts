@@ -26,8 +26,26 @@ export interface TronOpJson {
   fee: { token: string; amount: string; recipient: string };
 }
 
+/** What a caller should do with a refused sponsor request (TRON_FIX_SPEC §4). */
+export type TronRefusalKind = 'defer' | 'requote' | 'fail';
+
+/**
+ * Why sponsoring is off (TRON_FIX_SPEC §3). `db_indexes` is relay-specific:
+ * the sponsor's unique Mongo indexes (its locks) could not be created.
+ */
+export type TronSponsorDisabledReason =
+  | 'env'
+  | 'not_deployed'
+  | 'no_relayer_keys'
+  | 'db_indexes'
+  | 'paused';
+
 export interface TronSponsorContext {
   enabled: boolean;
+  /** The dashboard pause switch (tron_sponsor_control) is on for this chain. */
+  paused: boolean;
+  /** Why `enabled` is false; null when it is true. */
+  disabledReason: TronSponsorDisabledReason | null;
   chain: TronChain;
   chainId: string;
   factory: string | null;

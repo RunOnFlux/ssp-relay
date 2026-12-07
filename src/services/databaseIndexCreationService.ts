@@ -4,8 +4,10 @@ import serviceHelper from './serviceHelper';
 import enterpriseHooks from './enterpriseHooks';
 import ratesService from './ratesService';
 import log from '../lib/log';
+import { ensureTronIndexes, setTronIndexFailure } from './tronSponsorService';
 
 async function doIndexes() {
+  let tronIndexesAttempted = false;
   try {
     log.info('Creating collection indexes');
     const db = await serviceHelper.databaseConnection();
@@ -33,30 +35,11 @@ async function doIndexes() {
       .collection(config.collections.v1recoverypub)
       .createIndex({ wkIdentity: 1 }, { unique: true }); // one per identity, no expiry
 
-    // TRON sponsor. Own try/catch so a failure here can never skip the
-    // enterprise hook initialisation below.
-    try {
-      const tronOps = database.collection(config.collections.tronSponsorOps);
-      // Audit data: NO TTL. The unique digest index is also the broadcast
-      // dedupe lock (one sponsored transaction per signed Op).
-      await tronOps.createIndex({ digest: 1 }, { unique: true });
-      await tronOps.createIndex({ vault: 1, createdAt: -1 });
-      await tronOps.createIndex({ status: 1 });
-      const tronReservations = database.collection(
-        config.collections.tronNonceReservations,
-      );
-      // Quote nonce reservations live until the quoted Op's deadline.
-      await tronReservations.createIndex(
-        { expiresAt: 1 },
-        { expireAfterSeconds: 0 },
-      );
-      await tronReservations.createIndex(
-        { chain: 1, vault: 1, nonce: 1 },
-        { unique: true },
-      );
-    } catch (error) {
-      log.error(error);
-    }
+    // TRON sponsor. Never throws, so a failure here can never skip the
+    // enterprise hook initialisation below; it turns TRON sponsoring off
+    // instead (the indexes are the sponsor's locks).
+    tronIndexesAttempted = true;
+    await ensureTronIndexes(database);
 
     // Initialize enterprise hooks (loads enterprise module if installed)
     await enterpriseHooks.init({
@@ -70,6 +53,13 @@ async function doIndexes() {
     log.info('Collection indexes created.');
   } catch (error) {
     log.error(error); // failiure is ok, continue
+    if (!tronIndexesAttempted) {
+      // The database (or an earlier index) failed before the TRON indexes
+      // were even tried: the sponsor has no locks, so it stays off.
+      setTronIndexFailure(
+        'index creation did not reach the TRON sponsor indexes',
+      );
+    }
   }
 }
 

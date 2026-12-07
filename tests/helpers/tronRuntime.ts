@@ -21,6 +21,7 @@ import type { TronOpJson } from '../../src/types/tron';
 import {
   parseRelayerKeys,
   resolveTronNetwork,
+  setTronIndexFailure,
   type TronRuntime,
 } from '../../src/services/tronSponsorService';
 
@@ -47,6 +48,10 @@ export const NETWORK = resolveTronNetwork('tron', {
 });
 
 export function makeRuntime(overrides: Partial<TronRuntime> = {}) {
+  // The "sponsor indexes are missing" switch is process-wide (the Mongo-backed
+  // index suite sets it when it has no database): these tests bring their own
+  // collections with the real unique indexes.
+  setTronIndexFailure(null);
   const node = createFakeNode();
   const cols = fakeTronCollections();
   const clock = { now: NOW_MS };
@@ -111,7 +116,7 @@ export function makeOp(p: {
   feeToken?: 'TRX' | 'USDT';
   recipient?: string;
 }): Op {
-  const amount = p.feeAmount ?? 6_300_000n;
+  const amount = p.feeAmount ?? 6_600_000n;
   const recipient = p.recipient ?? COLLECTOR;
   return buildOp({
     calls: p.calls,

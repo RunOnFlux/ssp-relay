@@ -227,6 +227,7 @@ export function createFakeNode(): {
       case '/wallet/triggerconstantcontract':
         reply = trigger(body);
         break;
+      case '/walletsolidity/getnowblock':
       case '/wallet/getnowblock': {
         const id =
           state.block.number.toString(16).padStart(16, '0') + 'ab'.repeat(24);

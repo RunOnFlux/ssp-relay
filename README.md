@@ -241,15 +241,17 @@ How it works on-chain:
 
 ### Endpoints (`{status, data}` envelope)
 
-- `GET /v1/tron/sponsor?chain=tron|tronNile`: returns `{enabled, chain, chainId, factory, implementation, sponsor, feeCollector, ceilings:{trx, usdt}}`.
-- `POST /v1/tron/quote` (30/min/IP): takes `{chain, signers, threshold, calls, feeToken?, deadline?, max?}` and returns `{vault, deployed, nonce, deadline, fee, feeOptions, energy:{estimate}, maxSendable?, sponsorAvailable, unavailableReason?}`.
+- `GET /v1/tron/sponsor?chain=tron|tronNile`: returns `{enabled, paused, disabledReason, chain, chainId, factory, implementation, sponsor, feeCollector, ceilings:{trx, usdt}}`. `disabledReason` is `null` or one of `env` (kill switch off), `not_deployed`, `no_relayer_keys`, `db_indexes` (the sponsor's Mongo indexes, which are its locks, could not be created) or `paused` (the dashboard's pause switch: collection `tron_sponsor_control`, one document per chain `{_id: 'tron' | 'tronNile', paused, reason, updatedBy, updatedAt}`, read at most every 15 s; a read error never pauses).
+- `POST /v1/tron/quote` (6/min/IP; the public route as a whole may spend `tron.quoteNodeReadsPerMinute` node reads per minute, then it answers "busy" until the minute rolls, so quotes can never use the node capacity that broadcasts and receipt polling need): takes `{chain, signers, threshold, calls, feeToken?, deadline?, max?}` and returns `{vault, deployed, nonce, deadline, fee, feeOptions, energy:{estimate}, maxSendable?, sponsorAvailable, unavailableReason?}`.
   - The relay derives the vault itself; it never accepts one from the client.
   - It picks the lowest free nonce and reserves it until the deadline (`tron_nonce_reservations`, TTL on `expiresAt`). The deadline defaults to now + 30 min and can be at most 2 h.
   - The public route refuses `nonce` and `markup`. Only the enterprise hook may set them.
   - For a send-max, pass `max: {token}` (`TRX` or a TRC-20 address) and put the full balance in that call. `maxSendable` is the balance minus the fee when the fee is paid in the same token, otherwise the full balance.
   - `sponsorAvailable: false` means the vault can't pay the fee in any accepted token. `unavailableReason` starts with `INSUFFICIENT_FEE_BALANCE`.
   - Price: `energy × energyPriceSun + bandwidthBytes × 1000`, × markup (1.15). The floor is 2 TRX or 1 USDT. USDT is converted at the relay's TRX/USD rate (`/v1/rates`); with no usable rate, only TRX is offered.
-- `POST /v1/tron/broadcast` (10/min/IP, `requireWkIdentityAuthLegacyGated`): takes `{chain, signers, threshold, op, signatures}` and returns `{txid}`. Every broadcast is recorded in `tron_sponsor_ops` (no TTL; the dashboard reads it). Confirmation is polled from `walletsolidity/gettransactioninfobyid` in the background, and the record moves `broadcast → confirmed | failed`.
+- `POST /v1/tron/broadcast` (10/min/IP, strict `requireWkIdentityAuth`: the body must carry `wkIdentity` plus WK auth `signature`, `message`, `publicKey`, `witnessScript`, signed with payload action `action` over the body hash; unsigned requests are refused whatever `RELAY_LEGACY_UNAUTH_MODE` says): takes `{chain, signers, threshold, op, signatures}` and returns `{txid}`. Every broadcast is recorded in `tron_sponsor_ops` (no TTL; the dashboard reads it). Confirmation is polled from `walletsolidity/gettransactioninfobyid` in the background, and the record moves `broadcast → confirmed | failed`.
+  - The poller never takes "the node did not answer" for "the transaction failed". A receipt decides the record. "Never included" is concluded only when the node's solidified head is past the transaction's expiration and still does not know it. Otherwise it keeps polling with a growing pause; if no receipt could be read at all, the record becomes `failed` with `outcomeUnknown: true` and counts as a failure at the energy it had at stake, until the reconciler (startup and every 5 min) reads the real receipt.
+- Every error of these routes carries `data.refusal`: `defer` (transient, try later), `requote` (the fee or the Op is no longer valid) or `fail` (permanent for this Op).
 
 Network fees for TRON are not in `/v1/networkfees`: the quote is the fee.
 
@@ -288,9 +290,9 @@ Environment (secrets live **only** here):
 The relay derives the vault from `signers`/`threshold`, and the signatures must assemble for it. Then it refuses unless all of these hold:
 
 - the fee recipient is the fee collector, and the fee token is TRX or the network USDT;
-- the Op has at most 16 calls;
+- the Op has at most 16 calls, and every call runs known code only: TRX / TRC-10 to an account without code or to an SSP vault clone, `transfer` on a whitelisted TRC-20, or the vault's own nonce invalidation. An empty-calldata call is checked whatever its value (it runs the target's fallback);
 - the deadline is at least 60 s away and at most 31 days away;
-- the chain's failure circuit breaker (`maxFailedEnergyPerHour`) is closed;
+- the chain's failure circuit breakers are closed. They count recorded on-chain failures **and everything broadcast but not yet seen succeeding in a block**, at the energy it puts at stake, so a burst of concurrent Ops cannot pass limits that the first failure would show were exceeded;
 - acceptance is serialized per vault (a lock document in `tron_nonce_reservations`), so the checks below can't be raced by concurrent requests;
 - the per-vault daily cap holds, and the vault has fewer than 2 sponsored Ops that failed **on-chain** in the last 24 h (retries of the same Op included; they are kept in the record's `priorFailures`);
 - in-flight bound: no second Op with the same nonce in flight, and the vault's previous sponsored Op is already in a block (each Op is simulated against the head state, so two Ops admitted together could collide on funds or nonce and S would pay for the loser; a dropped transaction stops counting 2 minutes after it was built);
@@ -298,7 +300,7 @@ The relay derives the vault from `signers`/`threshold`, and the signatures must 
 - the sponsor is sane: percent is 0 and `origin_energy_limit > 0`;
 - the **full simulation of `sponsor.execute` from the chosen relayer** succeeds (`ret[0].ret === 'FAILED'` counts as failure even though `result.result` is `true`);
 - the Op deadline outlasts the transaction's expiry (reference block + 60 s, chain time);
-- **fee ≥ today's cost without markup**;
+- **fee ≥ today's cost without markup**, and on the public route also **fee ≥ the relay's price**: the fee it quoted for this Op (markup and floor included) or, with no quote on record, what it would quote now. The enterprise hook prices its own Ops and is held to the cost only;
 - simulated energy is at most the quoted estimate × 1.25 (the quote on record for this vault and nonce, and only if it was for the same calls, amounts aside; otherwise the relay re-estimates), at most 1.2M, and at most `origin_energy_limit`;
 - S has that much energy on top of what this relay process committed to broadcasts of the last 15 s (so two vaults checked at the same moment can't both count on the same energy and leave one to run OUT_OF_ENERGY).
 
@@ -332,7 +334,7 @@ Enterprise never holds TRON relayer keys. `enterpriseHooks.ts` injects three cal
 
 - **`getTronSponsorContext(chain)`**: the same object as `GET /v1/tron/sponsor`.
 - **`tronQuote(req)`**: a _trusted_ quote. Enterprise may pass its own `nonce` (a per-vault counter with no relay reservation), a `deadline` up to 31 days (the proposal expiry) and its own `markup` (1.5).
-- **`tronSponsorBroadcast({chain, signers, threshold, op, signatures})`**: returns `{txid}` after the full acceptance rule and throws `Error(message)` on refusal. Confirmation continues in the background into `tron_sponsor_ops`.
+- **`tronSponsorBroadcast({chain, signers, threshold, op, signatures})`**: returns `{txid}` after the full acceptance rule and throws `Error(message)` on refusal; the error carries `refusal: 'defer' | 'requote' | 'fail'`. Confirmation continues in the background into `tron_sponsor_ops`.
 
 ---
 

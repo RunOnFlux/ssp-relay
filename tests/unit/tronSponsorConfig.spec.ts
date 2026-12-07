@@ -349,6 +349,8 @@ describe('TRON sponsor configuration', function () {
       __setRuntimeForTests('tron', rt);
       expect(getSponsorContext('tron')).to.deep.equal({
         enabled: true,
+        paused: false,
+        disabledReason: null,
         chain: 'tron',
         chainId: '728126428',
         factory: FACTORY,

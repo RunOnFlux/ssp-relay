@@ -3,6 +3,7 @@ import config from 'config';
 import log from '../lib/log';
 
 let fiatRates = {};
+let cryptoRatesFetchedAtMs: number | null = null;
 let cryptoRates = {
   btc: 1,
   eth: 1,
@@ -182,9 +183,19 @@ async function fetchCryptoRates() {
       wtrx: response.data.data['1958'].quote.USD.price,
     };
     cryptoRates = prices;
+    cryptoRatesFetchedAtMs = Date.now();
   } catch (error) {
     log.error(error);
   }
+}
+
+/**
+ * When the crypto rates were last fetched successfully (unix ms), or null
+ * before the first success. A failed fetch keeps the previous rates, so
+ * consumers that price money from them must check this.
+ */
+function cryptoRatesFetchedAt(): number | null {
+  return cryptoRatesFetchedAtMs;
 }
 
 function getRates() {
@@ -218,6 +229,7 @@ async function initRates() {
 
 export default {
   getRates,
+  cryptoRatesFetchedAt,
   fetchFiatRates,
   fetchCryptoRates,
   initRates,

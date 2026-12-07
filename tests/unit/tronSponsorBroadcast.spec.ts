@@ -74,7 +74,10 @@ function receipt(txid, result = 'SUCCESS', extra = {}) {
 
 /** Vectors' vault funded with USDT so the transfer call simulates. */
 function vectorSetup(overrides = {}) {
-  const env = makeRuntime(overrides);
+  // The vector Op pays 6.3 TRX. The public route holds an unquoted Op to
+  // cost × 1.15 (the relay's price); at 40 sun per energy that is ~5.9 TRX,
+  // so the fixed vector fee is a valid sponsored price here.
+  const env = makeRuntime({ energyPriceSun: 40n, ...overrides });
   env.node.state.trc20.set(USDT, new Map([[LEAF.address, 100_000_000n]]));
   env.node.state.broadcastReply = (hex) => {
     const id = decodeTransaction(hex).txid;
@@ -336,7 +339,8 @@ describe('TRON sponsor broadcast — acceptance rule', function () {
         rt,
         broadcastRequest(
           v,
-          makeOp({ calls: trxCall, feeToken: 'USDT', feeAmount: 2_000_000n }),
+          // cost × 1.15 ≈ 2.21 USDT: the public route's price, not just cost
+          makeOp({ calls: trxCall, feeToken: 'USDT', feeAmount: 2_300_000n }),
         ),
       );
       expect(ok.txid).to.match(/^[0-9a-f]{64}$/);
@@ -685,11 +689,17 @@ describe('TRON sponsor broadcast — acceptance rule', function () {
         env.rt,
         broadcastRequest(v, makeOp({ calls: trxCall })),
       );
+      // The node's solidified head moves past the transaction's expiration
+      // and still does not know it: it was never included.
+      env.node.state.block.timestamp += 120_000n;
       await confirmation;
       expect(env.cols.ops.docs[0].status).to.equal('failed');
-      expect(env.cols.ops.docs[0].error).to.match(
-        /not solidified after 3 polls/,
-      );
+      expect(env.cols.ops.docs[0].error).to.match(/expired or dropped/);
+      expect(env.cols.ops.docs[0].outcomeUnknown).to.equal(undefined);
+      // S paid nothing: no failure is counted.
+      expect(
+        env.cols.reservations.docs.filter((d) => d.vault === '#failure'),
+      ).to.have.length(0);
     });
   });
 });
