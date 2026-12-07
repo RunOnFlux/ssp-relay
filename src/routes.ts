@@ -6,6 +6,7 @@ import actionApi from './apiServices/actionApi';
 import recoveryPubApi from './apiServices/recoveryPubApi';
 import ratesApi from './apiServices/ratesApi';
 import solPaymasterApi from './apiServices/solPaymasterApi';
+import tronSponsorApi from './apiServices/tronSponsorApi';
 import ticketsApi from './apiServices/ticketsApi';
 import contactApi from './apiServices/contactApi';
 import feeService from './services/networkFeesService';
@@ -227,6 +228,60 @@ const unsignedRecoveryIdentityLimiter = rateLimit({
     status: 'error',
     data: {
       message: 'Too many recovery requests for this identity. Please wait.',
+    },
+  },
+});
+
+// TRON sponsor broadcast — every accepted request makes SSP's energy account
+// pay for an on-chain transaction (reverts included), so it gets the same
+// 10/min/IP budget as the Solana paymaster. The route is strict
+// `requireWkIdentityAuth`: no released client ever called it unsigned, so
+// there is no legacy mode — an unsigned request is refused whatever
+// RELAY_LEGACY_UNAUTH_MODE says. SSP Key signs it like /v1/sol/broadcast
+// (ssp-key authenticateTronBroadcastBody): WK auth with payload action
+// 'action' over the body {chain, signers, threshold, op, signatures,
+// wkIdentity}; the middleware recomputes that hash from the received body
+// minus the four auth fields, so any changed field is refused. The service's
+// own acceptance rule stays the real guard (WK identities are free).
+const tronBroadcastLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 10,
+  standardHeaders: 'draft-8',
+  legacyHeaders: false,
+  keyGenerator: clientIpKey,
+  message: {
+    status: 'error',
+    data: {
+      message:
+        'Too many TRON broadcast requests. Please wait a minute and try again.',
+    },
+  },
+});
+
+// TRON sponsor quote — no on-chain cost, but each quote reads the TRON node
+// and reserves a vault nonce until its deadline, and the route is public
+// (no auth). Every node read of the relay is charged to ONE shared bucket at
+// the proxy Worker (TRON_RL_RELAY, 900/min) and to the provider's daily
+// quota, which broadcast simulations and receipt polling need too.
+// Measured: a 16-call quote to 16 new recipients is ~36 node requests (it was
+// 69 before reads were deduplicated; a repeat of the same quote within a few
+// seconds is ~3), so 6/min per IP is at most ~220 reads/min from one client.
+// The hard bound is not this limiter but the service's own budget
+// (tron.quoteNodeReadsPerMinute, 450/min per process = half the Worker
+// bucket): once the public quote route has spent it, quotes are refused
+// until the minute rolls and the other half stays free for broadcasts and
+// receipt polling, however many IPs ask for quotes.
+const tronQuoteLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 6,
+  standardHeaders: 'draft-8',
+  legacyHeaders: false,
+  keyGenerator: clientIpKey,
+  message: {
+    status: 'error',
+    data: {
+      message:
+        'Too many TRON quote requests. Please wait a minute and try again.',
     },
   },
 });
@@ -518,6 +573,24 @@ export default (app) => {
     requireWkIdentityAuthLegacyGated,
     (req, res) => {
       solPaymasterApi.postSetup(req, res);
+    },
+  );
+
+  // TRON sponsor — SSP's energy account pays the energy of vault operations;
+  // the vault pays a signed fee in the same transaction (see
+  // tronSponsorService for the acceptance rule).
+  app.get('/v1/tron/sponsor', (req, res) => {
+    tronSponsorApi.getSponsor(req, res);
+  });
+  app.post('/v1/tron/quote', tronQuoteLimiter, (req, res) => {
+    tronSponsorApi.postQuote(req, res);
+  });
+  app.post(
+    '/v1/tron/broadcast',
+    tronBroadcastLimiter,
+    requireWkIdentityAuth,
+    (req, res) => {
+      tronSponsorApi.postBroadcast(req, res);
     },
   );
 
@@ -1581,6 +1654,12 @@ export default (app) => {
     publicShareLimiter,
     (req, res) => {
       enterpriseApi.postPublicProposalShare(req, res);
+    },
+  );
+  app.post(
+    '/v1/enterprise/organizations/:id/vaults/:vaultId/proposals/:proposalId/tron-invalidate',
+    (req, res) => {
+      enterpriseApi.postVaultProposalTronInvalidate(req, res);
     },
   );
 

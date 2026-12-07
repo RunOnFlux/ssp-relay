@@ -3,6 +3,13 @@ import config from 'config';
 import axios from 'axios';
 import { sspRelayKeyHeaders } from '../lib/sspHosts';
 import { fetchPublicJson } from '../lib/safeFetch';
+import {
+  decodeStringResult,
+  decodeUint256Result,
+  isValidAddress,
+  selector,
+} from '@runonflux/tron-multisig';
+import { createTronClient } from './tronRpc';
 
 interface TokenMetadata {
   name: string | null;
@@ -179,6 +186,44 @@ async function fetchMetaplexMetadata(
   return { name: name || null, symbol: symbol || null, decimals: null, logo };
 }
 
+const TRC20_NAME = selector('name()');
+const TRC20_SYMBOL = selector('symbol()');
+const TRC20_DECIMALS = selector('decimals()');
+
+/**
+ * TRC-20 metadata straight from the contract through the branded full node
+ * (constant calls, no TronGrid v1 dependency). Name/symbol are optional —
+ * some tokens return bytes32 or nothing — but decimals must decode.
+ */
+async function getTronTokenMetadata(
+  contractAddress: string,
+  network: 'tron' | 'tronNile',
+): Promise<TokenMetadata> {
+  if (!isValidAddress(contractAddress)) {
+    throw new Error('Invalid TRON contract address');
+  }
+  const client = createTronClient(network);
+  const read = (data: Uint8Array) =>
+    client.call({ owner: contractAddress, contract: contractAddress, data });
+  const decimals = Number(decodeUint256Result(await read(TRC20_DECIMALS)));
+  if (!Number.isInteger(decimals) || decimals < 0 || decimals > 36) {
+    throw new Error('TRC-20 decimals out of range');
+  }
+  const optionalString = async (data: Uint8Array): Promise<string | null> => {
+    try {
+      const v = decodeStringResult(await read(data)).trim();
+      return v.length > 0 && v.length <= 64 ? v : null;
+    } catch {
+      return null;
+    }
+  };
+  const [name, symbol] = await Promise.all([
+    optionalString(TRC20_NAME),
+    optionalString(TRC20_SYMBOL),
+  ]);
+  return { name, symbol, decimals, logo: null };
+}
+
 /**
  * Token metadata is immutable once a contract or mint exists, and
  * /v1/tokeninfo is public and unauthenticated: every miss costs a metered
@@ -191,10 +236,13 @@ const TOKEN_METADATA_TTL_MS = 24 * 60 * 60 * 1000;
 const tokenMetadataCache = new Map<string, { at: number; value: unknown }>();
 
 function tokenMetadataCacheKey(contractAddress: string, network: string) {
-  // EVM addresses are case-insensitive hex; Solana mints are case-sensitive.
-  const address = network.startsWith('sol')
-    ? contractAddress
-    : contractAddress.toLowerCase();
+  // EVM addresses are case-insensitive hex; Solana mints and TRON base58
+  // contracts are case-sensitive (lowercasing them would let two different
+  // addresses share one cache entry).
+  const address =
+    network.startsWith('sol') || network.startsWith('tron')
+      ? contractAddress
+      : contractAddress.toLowerCase();
   return `${network}:${address}`;
 }
 
@@ -229,6 +277,9 @@ export async function getFromAlchemy(
 async function fetchTokenMetadata(contractAddress: string, network: string) {
   if (network === 'solDevnet' || network === 'solMainnet') {
     return getSolanaTokenMetadata(contractAddress, network);
+  }
+  if (network === 'tron' || network === 'tronNile') {
+    return getTronTokenMetadata(contractAddress, network);
   }
 
   let networkValue: Network;

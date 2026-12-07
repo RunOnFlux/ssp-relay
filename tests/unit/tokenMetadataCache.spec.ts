@@ -72,4 +72,43 @@ describe('tokenServices.getFromAlchemy cache', function () {
     await getFromAlchemy(MINT, 'solDevnet', t0);
     expect(post.callCount).to.be.greaterThan(before);
   });
+
+  // TRON base58 contracts are case-sensitive: the cache must key them by the
+  // exact string, never the lowercased one (as it does for EVM hex).
+  it('caches a TRC-20 by its exact-case address', async function () {
+    const USDT = 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t';
+    const word = (n: number) => n.toString(16).padStart(64, '0');
+    let nodeCalls = 0;
+    sinon.stub(globalThis, 'fetch').callsFake(async () => {
+      nodeCalls += 1;
+      return new Response(
+        JSON.stringify({
+          result: { result: true },
+          energy_used: 500,
+          constant_result: [word(6)],
+          transaction: { ret: [{}] },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    });
+    const t0 = Date.UTC(2026, 10, 19);
+    const first = (await getFromAlchemy(USDT, 'tron', t0)) as {
+      decimals: number;
+    };
+    expect(first.decimals).to.equal(6);
+    const calls = nodeCalls;
+    expect(calls).to.be.greaterThan(0);
+    // Same address again: answered from the cache.
+    await getFromAlchemy(USDT, 'tron', t0 + 1000);
+    expect(nodeCalls).to.equal(calls);
+    // The lowercased string is NOT that token (it is not even an address):
+    // it must not be answered from USDT's cache entry.
+    let error: Error | null = null;
+    try {
+      await getFromAlchemy(USDT.toLowerCase(), 'tron', t0 + 2000);
+    } catch (e) {
+      error = e as Error;
+    }
+    expect(error?.message).to.equal('Invalid TRON contract address');
+  });
 });

@@ -8,6 +8,10 @@ type FiatRates = Record<string, number>;
 // fiat[selected currency] and use 0 when the code is missing, so an empty
 // table shows every balance as 0.
 let fiatRates: FiatRates = {};
+// When the CRYPTO rates below were last fetched successfully (see
+// cryptoRatesFetchedAt). The fiat table has its own sources and fallback and
+// does not move this.
+let cryptoRatesFetchedAtMs: number | null = null;
 let cryptoRates = {
   btc: 1,
   eth: 1,
@@ -246,11 +250,28 @@ async function fetchCryptoRates() {
       // pricing it would inflate treasury displays with fake balances.
       sol: response.data.data['5426'].quote.USD.price,
       solMainnet: response.data.data['5426'].quote.USD.price,
+      // TRON TRX (CMC ID 1958, already fetched as `trx` for token lookups).
+      // `/v1/rates` chain-level lookups index by chain id verbatim, exactly
+      // like `solMainnet` above, so the `tron` chain id needs its own key or
+      // every TRON balance renders 0. WTRX is TRX wrapped 1:1.
+      // `tronNile` is intentionally absent — TEST-TRX has no value.
+      tron: response.data.data['1958'].quote.USD.price,
+      wtrx: response.data.data['1958'].quote.USD.price,
     };
     cryptoRates = prices;
+    cryptoRatesFetchedAtMs = Date.now();
   } catch (error) {
     log.error(error);
   }
+}
+
+/**
+ * When the crypto rates were last fetched successfully (unix ms), or null
+ * before the first success. A failed fetch keeps the previous rates, so
+ * consumers that price money from them must check this.
+ */
+function cryptoRatesFetchedAt(): number | null {
+  return cryptoRatesFetchedAtMs;
 }
 
 function getRates() {
@@ -287,6 +308,7 @@ async function initRates() {
 
 export default {
   getRates,
+  cryptoRatesFetchedAt,
   fetchFiatRates,
   fetchCryptoRates,
   initRates,

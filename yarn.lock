@@ -1537,6 +1537,19 @@ __metadata:
   languageName: node
   linkType: hard
 
+"@runonflux/tron-multisig@npm:0.1.0":
+  version: 0.1.0
+  resolution: "@runonflux/tron-multisig@npm:0.1.0"
+  dependencies:
+    "@noble/curves": "npm:2.4.0"
+    "@noble/hashes": "npm:2.4.0"
+    "@scure/base": "npm:2.4.0"
+  bin:
+    tron-multisig: dist/bin.js
+  checksum: 10c0/429624eb1e35e2f321dd1fc557922ce848e1a830fdec66d726c2c0c6914c62039ca5cc32c1eae0834fce91361243127cea8b6e1e59b2e8b531bd408ffc46f5d0
+  languageName: node
+  linkType: hard
+
 "@runonflux/utxo-lib@npm:1.1.0":
   version: 1.1.0
   resolution: "@runonflux/utxo-lib@npm:1.1.0"
@@ -7182,6 +7195,7 @@ __metadata:
     "@eslint/js": "npm:10.0.1"
     "@runonflux/aa-schnorr-multisig-sdk": "npm:1.5.0"
     "@runonflux/solana-multisig": "npm:0.12.1"
+    "@runonflux/tron-multisig": "npm:0.1.0"
     "@runonflux/utxo-lib": "npm:1.1.0"
     "@scure/bip32": "npm:2.4.0"
     "@solana/spl-token": "npm:0.4.15"
