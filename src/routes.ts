@@ -12,6 +12,7 @@ import contactApi from './apiServices/contactApi';
 import feeService from './services/networkFeesService';
 import tokenApi from './apiServices/tokenApi';
 import onramperApi from './apiServices/onramperApi';
+import { getOnrampNetworks } from './services/onrampAvailabilityService';
 import noncesApi from './apiServices/noncesApi';
 import enterpriseNotificationApi from './apiServices/enterpriseNotificationApi';
 import enterpriseApi from './apiServices/enterpriseApi';
@@ -84,6 +85,25 @@ const webhookTestLimiter = rateLimit({
   },
 });
 
+// Org invitation create + revoke share one bucket. Each call can send an
+// email, and on 2026-11-29 a script looped invite → revoke to spam inboxes.
+// The real per-org / per-recipient caps live in ssp-relay-enterprise; this
+// only blunts bursts. 10/min/IP is well above clicking through an invite list.
+const invitationMutationLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 10,
+  standardHeaders: 'draft-8',
+  legacyHeaders: false,
+  keyGenerator: clientIpKey,
+  message: {
+    status: 'error',
+    data: {
+      message:
+        'Too many invitation changes. Please wait a minute and try again.',
+    },
+  },
+});
+
 // Unauthenticated /stripe/prices — purely static data (env vars + tier
 // presets, no Stripe API call). Cached aggressively at the HTTP layer so
 // in-memory rate limiting is mostly belt-and-suspenders. Higher cap so a
@@ -91,6 +111,17 @@ const webhookTestLimiter = rateLimit({
 const pricingLimiter = rateLimit({
   windowMs: 60 * 1000,
   max: 120,
+  standardHeaders: 'draft-8',
+  legacyHeaders: false,
+  keyGenerator: clientIpKey,
+});
+
+// Unauthenticated /v1/tokeninfo — a cache miss costs a metered provider call
+// (Alchemy token metadata, or Solana RPC reads). Wallets and the enterprise
+// app call it once per custom-token import, so 30/min/IP is generous.
+const tokenInfoLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 30,
   standardHeaders: 'draft-8',
   legacyHeaders: false,
   keyGenerator: clientIpKey,
@@ -576,18 +607,34 @@ export default (app) => {
     tokenApi.getKnownTokens(req, res);
   });
   // get token information endpoint
-  app.get('/v1/tokeninfo{/:network}{/:address}', (req, res) => {
-    enterpriseHooks.onTokenInfo(req).catch((e) => log.error(e));
-    tokenApi.getTokenInfo(req, res);
-  });
+  app.get(
+    '/v1/tokeninfo{/:network}{/:address}',
+    tokenInfoLimiter,
+    (req, res) => {
+      enterpriseHooks.onTokenInfo(req).catch((e) => log.error(e));
+      tokenApi.getTokenInfo(req, res);
+    },
+  );
   // get enabled services, used to toggle off on third party features in the app
   app.get('/v1/services', (req, res) => {
     enterpriseHooks.onServices(req).catch((e) => log.error(e));
-    res.json(config.services);
+    // onrampNetworks: per-network Buy/Sell availability for the caller's
+    // country (Cloudflare header), so the wallet can grey out coins no
+    // provider sells. Omitted until the first Onramper check completes.
+    const onrampNetworks = getOnrampNetworks(req.headers['cf-ipcountry']);
+    res.json(
+      onrampNetworks ? { ...config.services, onrampNetworks } : config.services,
+    );
   });
-  // onramper signing endpoint
+  // onramper signing endpoint (V1 HMAC over a wallet-built string; kept for
+  // wallets released before /v1/onramper/url)
   app.post('/v1/sign/onramper', (req, res) => {
     onramperApi.postDataToSign(req, res);
+  });
+  // onramper widget URL: the relay builds and signs the whole URL (V1 or
+  // Signature V2 per config.onramper.signatureVersion)
+  app.post('/v1/onramper/url', (req, res) => {
+    onramperApi.postWidgetUrl(req, res);
   });
 
   // SSP Enterprise - notification subscription (requires wkIdentity auth)
@@ -705,14 +752,19 @@ export default (app) => {
   });
 
   // SSP Enterprise - Organization Invitation endpoints
-  app.post('/v1/enterprise/organizations/:id/invitations', (req, res) => {
-    enterpriseApi.postOrgInvitation(req, res);
-  });
+  app.post(
+    '/v1/enterprise/organizations/:id/invitations',
+    invitationMutationLimiter,
+    (req, res) => {
+      enterpriseApi.postOrgInvitation(req, res);
+    },
+  );
   app.get('/v1/enterprise/organizations/:id/invitations', (req, res) => {
     enterpriseApi.getOrgInvitations(req, res);
   });
   app.delete(
     '/v1/enterprise/organizations/:id/invitations/:invId',
+    invitationMutationLimiter,
     (req, res) => {
       enterpriseApi.deleteOrgInvitation(req, res);
     },

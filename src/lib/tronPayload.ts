@@ -89,6 +89,7 @@ export function parseTronOpPayload(
   } catch (e) {
     throw new Error(
       `Invalid TRON payload format: invalid op (${(e as Error).message})`,
+      { cause: e },
     );
   }
   if (

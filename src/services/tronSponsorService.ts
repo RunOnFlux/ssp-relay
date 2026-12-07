@@ -368,10 +368,7 @@ function isDuplicateKeyError(e: unknown): boolean {
 // ---------------------------------------------------------------------------
 
 type DeploymentField =
-  | 'factory'
-  | 'implementation'
-  | 'sponsor'
-  | 'feeCollector';
+  'factory' | 'implementation' | 'sponsor' | 'feeCollector';
 const DEPLOYMENT_FIELDS: DeploymentField[] = [
   'factory',
   'implementation',
@@ -1542,7 +1539,7 @@ export async function pickAndReserveNonce(
  */
 export function callsShapeKey(calls: readonly Call[]): string {
   const parts = calls.map((c) => {
-    let transfer: ReturnType<typeof decodeTrc20Transfer> = null;
+    let transfer: ReturnType<typeof decodeTrc20Transfer>;
     try {
       transfer = c.data.length > 0 ? decodeTrc20Transfer(c.data) : null;
     } catch {
@@ -1831,7 +1828,7 @@ export async function assertSponsorableCalls(
     if (c.value === 0n && tokens.has(c.to)) {
       // decodeTrc20Transfer returns null (not throws) for anything that is not
       // exactly a canonical transfer(address,uint256) — e.g. approve().
-      let transfer: ReturnType<typeof decodeTrc20Transfer> = null;
+      let transfer: ReturnType<typeof decodeTrc20Transfer>;
       try {
         transfer = decodeTrc20Transfer(c.data);
       } catch {
@@ -3494,7 +3491,7 @@ async function acceptLocked(
           { digest: digestHex, txid },
           { $set: { status: 'failed', error: e.message } },
         );
-        throw new Error(`TRON broadcast refused: ${e.message}`);
+        throw new Error(`TRON broadcast refused: ${e.message}`, { cause: e });
       }
       // Same bytes already in the pool: that is our transaction.
     } else {
@@ -3505,6 +3502,7 @@ async function acceptLocked(
       );
       throw new Error(
         `TRON broadcast outcome unknown for ${txid}: ${(e as Error).message}`,
+        { cause: e },
       );
     }
   }

@@ -34,11 +34,7 @@ export type TronRefusalKind = 'defer' | 'requote' | 'fail';
  * the sponsor's unique Mongo indexes (its locks) could not be created.
  */
 export type TronSponsorDisabledReason =
-  | 'env'
-  | 'not_deployed'
-  | 'no_relayer_keys'
-  | 'db_indexes'
-  | 'paused';
+  'env' | 'not_deployed' | 'no_relayer_keys' | 'db_indexes' | 'paused';
 
 export interface TronSponsorContext {
   enabled: boolean;

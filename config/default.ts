@@ -1,6 +1,7 @@
 import dbsecrets from './dbsecrets';
 import apisecrets from './apisecrets';
 import freshdesksecrets from './freshdesksecrets';
+import helpdesksecrets from './helpdesksecrets';
 import alchemysecrets from './alchemysecrets';
 import onrampersecrets from './onrampersecrets';
 import emailsecrets from './emailsecrets';
@@ -39,12 +40,22 @@ export default {
     freshdesk: freshdesksecrets.apikey,
     alchemy: alchemysecrets.alchemyApiKey,
     onramper: onrampersecrets.secretKey,
+    // Onramper Signature V2 Ed25519 private key (PEM). The same key pair as
+    // ZelCore's backend, since both use the same Onramper API key.
+    // ONRAMPER_SIGN_V2_PRIVATE_KEY overrides it at runtime.
+    onramperSignV2: onrampersecrets.signV2PrivateKey,
     coingecko: apisecrets.coingeckoApiKey,
   },
   freshdesk: {
     namespace: freshdesksecrets.namespace,
     groupId: freshdesksecrets.groupid,
     ips: freshdesksecrets.ips,
+  },
+  // The Flux Helpdesk (support.runonflux.io), which replaces Freshdesk. Tickets go there
+  // once both are set in helpdesksecrets.ts; while either is empty they go to Freshdesk.
+  helpdesk: {
+    url: helpdesksecrets.url,
+    token: helpdesksecrets.token,
   },
   email: {
     smtp: {
@@ -56,6 +67,22 @@ export default {
     },
     from: emailsecrets.from,
     to: emailsecrets.to,
+  },
+  onramper: {
+    // Public widget API key, shared with ZelCore (not a secret: it is in every
+    // widget URL).
+    apiKey: 'pk_prod_01JDMCZ0ZRZ14VBRW20B4HC04V',
+    widgetEndpoint: 'https://buy.onramper.com',
+    // Widget URL signing for POST /v1/onramper/url: 'v1' (legacy HMAC) or 'v2'
+    // (Ed25519 + endUserIpHash). 'v2' needs keys.onramperSignV2 on every relay
+    // instance; Onramper registered the public key on 2026-11-16, and ZelCore's
+    // backend signs with the same key pair. ONRAMPER_SIGNATURE_VERSION=v1
+    // rolls back at runtime.
+    signatureVersion: 'v2',
+    // V2 only: bind each checkout to the caller's IP (endUserIpHash). Kill
+    // switch if users hit IP-mismatch 403s; ONRAMPER_BIND_END_USER_IP=false
+    // overrides it at runtime.
+    bindEndUserIp: true,
   },
   services: {
     onramp: true,
