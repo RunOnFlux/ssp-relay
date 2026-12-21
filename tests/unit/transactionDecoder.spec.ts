@@ -108,7 +108,7 @@ describe('Transaction Decoder', function () {
 
   // Wallet → Key approval: the relay decodes the partially signed (wallet
   // only) transaction for the push notification.
-  describe('Decode Transaction: Zcash-family (NU7)', function () {
+  describe('Decode Transaction: Zcash-family (NU7 format, NU8 branch id)', function () {
     function partiallySigned(libid, version, groupId, amounts) {
       const network = utxolib.networks[libid];
       const kpWallet = utxolib.ECPair.makeRandom({ network });
@@ -148,7 +148,7 @@ describe('Transaction Decoder', function () {
         0x26a7270a,
         [100000000, 25000000],
       );
-      expect(hex.slice(0, 24)).to.equal('050000800a27a726d90a1977');
+      expect(hex.slice(0, 24)).to.equal('050000800a27a7269230e142');
       const response = await transactionDecoder.decodeTransactionForApproval(
         hex,
         'zec',
