@@ -54,7 +54,7 @@
     "express-rate-limit": "8.7.3",
     "firebase-admin": "14.5.0",
     "lru-cache": "11.5.3",
-    "mongodb": "7.8.0",
+    "mongodb": "7.9.0",
     "morgan": "1.12.1",
     "node-cmd": "6.0.1",
     "nodemailer": "10.3.1",
