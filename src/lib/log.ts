@@ -16,8 +16,30 @@ function getFilesizeInBytes(filename) {
   }
 }
 
+// Provider API keys travel inside request URLs (Alchemy puts the key in the
+// path, others in a query parameter). Library errors (ethers, alchemy-sdk,
+// axios) quote that URL in their message and stack, so without this every
+// failed call would write the key to the log files and stdout.
+const SECRET_PATTERNS: Array<[RegExp, string]> = [
+  [/(alchemy\.com\/(?:v2|v3|nft\/v[23])\/)[^\s"'\\/?#&]+/gi, '$1[redacted]'],
+  [
+    /([?&](?:api-key|apikey|api_key|access_token|token|key)=)[^&#\s"'\\]+/gi,
+    '$1[redacted]',
+  ],
+];
+
+export function redactSecrets(text: string): string {
+  let out = text;
+  for (const [pattern, replacement] of SECRET_PATTERNS) {
+    out = out.replace(pattern, replacement);
+  }
+  return out;
+}
+
 function ensureString(parameter) {
-  return typeof parameter === 'string' ? parameter : JSON.stringify(parameter);
+  return redactSecrets(
+    typeof parameter === 'string' ? parameter : JSON.stringify(parameter),
+  );
 }
 
 function writeToFile(filepath, args) {
@@ -32,7 +54,7 @@ function writeToFile(filepath, args) {
     `${new Date().toISOString()}          ${ensureString(args.message || args)}\n`,
   );
   if (args.stack && typeof args.stack === 'string') {
-    stream.write(`${args.stack}\n`);
+    stream.write(`${redactSecrets(args.stack)}\n`);
   }
   stream.end();
 }
