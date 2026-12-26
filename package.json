@@ -16,7 +16,7 @@
   "license": "MIT",
   "resolutions": {
     "viem": "2.57.16",
-    "axios": "1.21.0",
+    "axios": "1.22.0",
     "engine.io": "6.6.11",
     "socket.io-adapter": "2.5.8",
     "socket.io-parser": "4.2.7",
@@ -41,7 +41,7 @@
     "@solana/web3.js": "1.98.4",
     "alchemy-sdk": "3.6.5",
     "apicache": "1.6.3",
-    "axios": "1.21.0",
+    "axios": "1.22.0",
     "bchaddrjs": "0.5.2",
     "bignumber.js": "11.1.5",
     "bitcoinjs-message": "2.2.0",
